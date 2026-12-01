@@ -20,6 +20,7 @@ try:
     from shapely.geometry import LineString, Point, Polygon, box
     from shapely.ops import nearest_points
     from shapely.strtree import STRtree
+    from pcb_surface_paths import cross_face_paths, same_face_path, wall_portal_candidates
 except ImportError as error:
     raise SystemExit("Install the PCB geometry dependency first: python -m pip install olefile shapely") from error
 
@@ -81,6 +82,8 @@ class Opening:
     stream: str
     index: int
     offset: int
+    ref: str | None = None
+    pad: str | None = None
 
 
 def point_coordinates(point):
@@ -214,11 +217,14 @@ def read_native(path, *, outer_clearance_only=False):
                 }:
                     raise ValueError(f"Pads6[{index}] has an unverified multilayer pad span")
             hole_shape = extra[262] if len(extra) >= 596 else 0
-            if diameter and hole_shape not in (0, 2):
+            plated = bool(diameter and data[60])
+            # A verified plated square drill keeps its outer copper land. An
+            # unplated square drill would need its own board-opening geometry.
+            if diameter and hole_shape not in (0, 2) and not (hole_shape == 1 and plated):
                 raise ValueError(f"Unsupported drill shape {hole_shape} in Pads6[{index}]")
-            if diameter and data[60] and hole_shape == 2:
+            if diameter and plated and hole_shape == 2:
                 plated_slots += 1
-            if diameter and not data[60]:
+            if diameter and not plated:
                 center = Point(x, y)
                 if hole_shape == 2:
                     length = max(units(extra, 263, 1)[0], diameter)
@@ -226,7 +232,10 @@ def read_native(path, *, outer_clearance_only=False):
                     axis = LineString([(-axis_length / 2, 0), (axis_length / 2, 0)])
                     drill_angle = integer(extra, 267, "d") + angle
                     center = translate(rotate(axis, drill_angle, origin=(0, 0)), x, y)
-                holes.append(Opening(f"npth-{index}", center.buffer(diameter / 2, quad_segs=64), "Pads6", index, offset))
+                owner = integer(data, 7, "H")
+                ref = components[owner].get("SOURCEDESIGNATOR") if owner < len(components) else None
+                holes.append(Opening(f"npth-{index}", center.buffer(diameter / 2, quad_segs=64),
+                                     "Pads6", index, offset, ref, pad))
                 continue
             for side, width, height, code, alternate_at, corner_at in (
                 (1, tx, ty, 49, 532, 564), (32, bx, by, 51, 563, 595),
@@ -662,7 +671,30 @@ def reconcile_openings(native, routes, route_options):
     return [opening for opening in native if opening.id not in conflicts] + routes, conflicts
 
 
-def measure_scopes(copper, scopes, surface, openings, seams, thickness):
+def scope_path_witnesses(config, first, second, layers, copper, nominal, outline, openings, radius, thickness):
+    if nominal is None:
+        raise ValueError("Surface paths are only supported for the two-layer surface model")
+    if (not isinstance(config, dict) or set(config) - {"same_face", "cross_face"}
+            or type(config.get("same_face", False)) is not bool):
+        raise ValueError("path_witnesses needs same_face (boolean) or cross_face (object)")
+    witnesses = {}
+    if config.get("same_face"):
+        witnesses["same_face"] = {
+            layer: same_face_path(nominal, first[layer], second[layer], (layers[layer] or {}).get("planar_clearance"), radius)
+            for layer in OUTER.values()
+        }
+    if "cross_face" in config:
+        wall = wall_portal_candidates(config["cross_face"], nominal, outline, openings, copper, GEOMETRY_TOLERANCE_MM)
+        if thickness is not None and wall["wall_thickness_upper_mm"] < thickness:
+            raise ValueError("Cross-face wall upper thickness is below minimum_board_thickness_mm")
+        witnesses["cross_face"] = {
+            "top_to_bottom": cross_face_paths(nominal, first["top"], second["bottom"], wall, radius),
+            "bottom_to_top": cross_face_paths(nominal, first["bottom"], second["top"], wall, radius),
+        }
+    return witnesses
+
+
+def measure_scopes(copper, scopes, surface, openings, seams, thickness, *, nominal=None, outlines=None):
     measurements = []
     ids = set()
     for scope in scopes:
@@ -683,14 +715,53 @@ def measure_scopes(copper, scopes, surface, openings, seams, thickness):
         if thickness is not None:
             cross["top_to_bottom"] = measure(first["top"], second["bottom"], surface, openings, seams, radius, thickness)
             cross["bottom_to_top"] = measure(first["bottom"], second["top"], surface, openings, seams, radius, thickness)
-        measurements.append({"id": scope["id"], "a": scope["a"], "b": scope["b"], "threshold_mm": threshold,
-                             "layers": layers, "cross_face": cross})
+        result = {"id": scope["id"], "a": scope["a"], "b": scope["b"], "threshold_mm": threshold,
+                  "layers": layers, "cross_face": cross}
+        if "path_witnesses" in scope:
+            result["path_witnesses"] = scope_path_witnesses(
+                scope["path_witnesses"], first, second, layers, copper, nominal, outlines, openings, radius, thickness
+            )
+        measurements.append(result)
     return measurements
+
+
+def review_candidates(copper, openings):
+    """Inventory CAD objects whose electrical or manufacturing role still needs proof."""
+    unnetted = [
+        {"stream": item.stream, "index": item.index, "offset": item.offset, "layer": item.layer,
+         "ref": item.ref, "pad": item.pad, "bounds_mm": list(item.polygon.bounds)}
+        for item in copper if item.net is None
+    ]
+    sources = [
+        {"id": item.id, "stream": item.stream, "index": item.index, "offset": item.offset,
+         "ref": item.ref, "pad": item.pad, "bounds_mm": list(item.polygon.bounds),
+         "geometry_kind": ("native_cutout" if item.stream == "Regions6" else
+                           "unplated_drill" if item.stream == "Pads6" else "selected_manufacturing_route")}
+        for item in openings
+    ]
+    return {"unnetted_copper": unnetted, "openings": sources,
+            "limits": ["A missing CAD net name does not establish electrical isolation.",
+                       "Opening geometry does not establish eligibility for a company isolation slot rule."]}
+
+
+def add_relative_coordinates(value, origin):
+    """Keep native coordinates intact and append a report-relative location to paired anchors."""
+    if isinstance(value, list):
+        for item in value:
+            add_relative_coordinates(item, origin)
+    elif isinstance(value, dict):
+        if "xy_mm" in value:
+            value["xy_from_outline_origin_mm"] = [round(coordinate - datum, 9)
+                                                   for coordinate, datum in zip(value["xy_mm"], origin)]
+        for item in value.values():
+            add_relative_coordinates(item, origin)
 
 
 def outer_clearance(args, options):
     if args.gm1 or options.get("mechanical_route") or "minimum_board_thickness_mm" in options:
         raise ValueError("Outer clearance measures planar copper only; omit routing and minimum board thickness")
+    if options.get("include_review_candidates") or options.get("include_relative_coordinates"):
+        raise ValueError("Board-opening candidates and outline coordinates require the two-layer surface model")
     scopes = options.get("scopes")
     if not isinstance(scopes, list) or not scopes:
         raise ValueError("Outer clearance needs at least one scope with both copper selections")
@@ -725,6 +796,9 @@ def run(args):
     options = json.loads(args.scopes.read_text(encoding="utf-8-sig")) if args.scopes else {}
     if not isinstance(options, dict):
         raise ValueError("The scope file must contain a JSON object")
+    for flag in ("include_review_candidates", "include_relative_coordinates"):
+        if flag in options and type(options[flag]) is not bool:
+            raise ValueError(f"{flag} must be a boolean")
     if args.out.resolve() in {path.resolve() for path in (args.pcb, args.gm1, args.scopes) if path}:
         raise ValueError("The output path must differ from all source input paths")
     if args.outer_clearance_only:
@@ -777,7 +851,9 @@ def run(args):
     }
     details, groups = route_report(routes, native_openings, by_layer, outline)
     seams = build_seams(board, routes, [item for item in native_openings if item.id not in overridden_cutouts])
-    measurements = measure_scopes(copper, options.get("scopes", []), board, openings, seams, thickness)
+    measurements = measure_scopes(copper, options.get("scopes", []), board, openings, seams, thickness,
+                                  nominal=nominal_board, outlines=outlines)
+    origin = outline.bounds[:2]
     result = {
         "schema_version": 1,
         "pcb": source(args.pcb),
@@ -785,6 +861,8 @@ def run(args):
         "scopes": source(args.scopes) if args.scopes else None,
         "geometry": {
             "outline_bounds_mm": list(outline.bounds),
+            "coordinate_reference": {"native_units": "mm", "outline_origin_mm": list(origin),
+                                     "origin_basis": "BoardRegions outline bounding-box minimum X and Y"},
             "copper_layers": stack,
             "cutout_count": sum(item.stream == "Regions6" for item in native_openings),
             "unplated_drill_count": sum(item.stream == "Pads6" for item in native_openings),
@@ -807,6 +885,14 @@ def run(args):
                    "Component bodies, solder geometry, coating, and enclosure are outside this model.",
                    "Opposite-face results are projected board-surface lower bounds, not measured 3D paths."],
     }
+    if options.get("include_review_candidates"):
+        result["review_candidates"] = review_candidates(copper, openings)
+    if options.get("include_relative_coordinates"):
+        for field in ("board_edge", "board_edge_tracks", "measurements"):
+            add_relative_coordinates(result[field], origin)
+    if any("path_witnesses" in row for row in measurements):
+        result["limits"].append("Surface path witnesses are bounded geometric candidates. They do not establish "
+                                "the shortest path or alter the existing clearance and creepage results.")
     args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 

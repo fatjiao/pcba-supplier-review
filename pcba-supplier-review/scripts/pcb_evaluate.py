@@ -101,6 +101,33 @@ def operating_voltage_matches(rule, voltage):
     return lower <= voltage and (upper is None or voltage < upper)
 
 
+def describe_conditions(item, voltage):
+    conditions = item.get('operating_conditions')
+    if conditions is None:
+        return ''
+    if not isinstance(conditions, dict):
+        raise ValueError('operating_conditions 必须为对象。')
+    peak = quantity(conditions.get('working_vpeak'), '工作峰值电压 Vpeak')
+    cti = quantity(conditions.get('material_cti'), '材料 CTI')
+    descriptions = []
+    for value, label, evidence in ((voltage, 'Vrms', 'voltage_evidence'), (peak, 'Vpeak', 'peak_evidence'),
+                                   (cti, 'CTI', 'material_evidence')):
+        if value is None:
+            continue
+        reference = conditions.get(evidence)
+        if not isinstance(reference, str) or not reference.strip():
+            raise ValueError(f'{label} 缺少原始取证位置 {evidence}。')
+        descriptions.append(f'{label} {value}（{reference.strip()}）')
+    coating = conditions.get('coating')
+    if coating is not None:
+        if not isinstance(coating, str) or not coating.strip() or not str(conditions.get('coating_evidence') or '').strip():
+            raise ValueError('涂层状态需要涂层证据。')
+        descriptions.append(f"涂层 {coating}（{conditions['coating_evidence']}）")
+    if not descriptions:
+        raise ValueError('operating_conditions 需要至少一项可追溯工况或材料参数。')
+    return ' 工况与材料证据：' + '，'.join(descriptions) + '。J/K 使用已选公司的现行条款。'
+
+
 def row_disposition(item, rule, branch, evidence, voltage, low, high, limit, target):
     applicable = item.get('applicable')
     if applicable is not None and type(applicable) is not bool:
@@ -143,6 +170,7 @@ def evaluate_row(item, rules, branch=None):
         reason += rule['source_note']
     if evidence:
         reason += f' {evidence}'
+    reason += describe_conditions(item, voltage)
     criterion = rule['criterion'] if rule else '待映射公司检查项'
     if rule:
         reference = f"J{rule_row}:K{rule_row}，{rule['enforcement']}，{rule['market']} / {rule['supply']} / 污染等级 {rule['pollution_degree']}"

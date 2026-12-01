@@ -94,26 +94,56 @@ def decode_pascal(blob, label, warnings):
         return blob[1:].decode("cp1252", errors="replace")
 
 
-def wide_strings(ole):
-    """Decode the indexed UTF-16LE entries independently of the text count."""
-    if not ole.exists("WideStrings6/Data"):
-        return {}
-    with ole.openstream("WideStrings6/Data") as stream:
-        data = stream.read()
+def decode_wide_strings(data, *, legacy_count=None):
+    """Consume the full UTF-16LE index table, including verified legacy empty entries."""
     position = 0
     strings = {}
+    omitted = 0
     while position < len(data):
         if len(data) - position < 8:
             raise ValueError(f"Truncated WideStrings6 header at {position}")
         index, size = struct.unpack_from("<II", data, position)
-        end = position + 8 + size
+        start = position + 8
+        end = start + size
+        if legacy_count is not None:
+            if index != len(strings) or index >= legacy_count:
+                raise ValueError(f"Unexpected legacy WideStrings6 index {index} at {position}")
+            # Some older files write size 2 for an empty entry but omit the null word.
+            # Accept that layout only with the next consecutive index in a complete table.
+            if (size == 2 and index + 1 < legacy_count and len(data) - start >= 8
+                    and integer(data, start) == index + 1):
+                end = start
+                omitted += 1
         if size % 2 or end > len(data):
             raise ValueError(f"Truncated UTF-16LE string in WideStrings6[{index}] at {position}")
-        value = data[position + 8:end].decode("utf-16-le").split("\0", 1)[0]
+        value = data[start:end].decode("utf-16-le").split("\0", 1)[0]
         if index in strings and strings[index]["text"] != value:
             raise ValueError(f"Conflicting entries in WideStrings6[{index}]")
         strings.setdefault(index, {"text": value, "offset": position})
         position = end
+    if legacy_count is not None and (len(strings) != legacy_count or not omitted):
+        raise ValueError("Legacy WideStrings6 data does not match its declared record count")
+    return strings, omitted
+
+
+def wide_strings(ole, warnings):
+    """Try the standard layout before checking the legacy table against its own header."""
+    if not ole.exists("WideStrings6/Data"):
+        return {}
+    with ole.openstream("WideStrings6/Data") as stream:
+        data = stream.read()
+    try:
+        strings, _ = decode_wide_strings(data)
+        return strings
+    except ValueError:
+        if not ole.exists("WideStrings6/Header"):
+            raise
+        with ole.openstream("WideStrings6/Header") as stream:
+            header = stream.read()
+        if len(header) != 4:
+            raise
+        strings, omitted = decode_wide_strings(data, legacy_count=integer(header))
+    warnings.append(f"WideStrings6 recovered {omitted} legacy empty entries with an omitted UTF-16LE null word")
     return strings
 
 
@@ -131,7 +161,7 @@ def text_evidence(ole, components, warnings):
     if not ole.exists(f"{scope}/Header") and not ole.exists(f"{scope}/Data"):
         warnings.append("Texts6 is absent; source identifiers cannot establish physical PCB designators")
         return []
-    unicode = wide_strings(ole)
+    unicode = wide_strings(ole, warnings)
     orphan_texts = []
     short_owner_records = 0
     for index, offset, (body, legacy) in records(ole, scope, 5, blocks=2):
@@ -243,7 +273,7 @@ def duplicate_refs(groups):
 
 def pcb_pads(ole, components, nets, layer_names, warnings):
     rows = []
-    for index, offset, (name, _, _, _, body, _) in records(ole, "Pads6", 2, blocks=6):
+    for index, offset, (name, _, _, _, body, extra) in records(ole, "Pads6", 2, blocks=6):
         if len(body) < 61:
             raise ValueError(f"Truncated Pads6[{index}] at {offset}")
         net_id, owner_id = integer(body, 3, "H"), integer(body, 7, "H")
@@ -258,6 +288,8 @@ def pcb_pads(ole, components, nets, layer_names, warnings):
                "net": nets[net_id]["name"] if net_id != NO_OWNER_OR_NET else None,
                "xy_mm": units(body, 13, 2), "layer_code": layer, "layer": layer_names.get(layer),
                "hole_diameter_mm": diameter, "plated": bool(body[60]) if diameter else None}
+        if diameter and len(extra) >= 596:
+            row["hole_shape_code"] = extra[262]
         if len(body) >= 120 and (body[114] or body[117]):
             row["drill_to_layer_code"] = body[114]
             row["drill_from_layer_code"] = body[117]
@@ -267,6 +299,24 @@ def pcb_pads(ole, components, nets, layer_names, warnings):
             else:
                 warnings.append(f"Pads6[{index}] owner index {owner} is outside Components6")
         rows.append(row)
+    return rows
+
+
+def pcb_rules(ole, warnings):
+    """Read optional CAD rule properties as evidence, without applying them to company checks."""
+    name = "Rules6"
+    if not ole.exists(f"{name}/Header") and not ole.exists(f"{name}/Data"):
+        return []
+    rows = []
+    try:
+        for index, offset, (body,) in records(ole, name, untyped_prefix_bytes=2):
+            fields = text_fields(body)
+            if not fields.get("RULEKIND"):
+                raise ValueError(f"{name}[{index}] has no readable rule kind")
+            rows.append({"index": index, "offset": offset, "properties": fields})
+    except ValueError as error:
+        warnings.append(f"{name} CAD rules could not be read: {error}")
+        return []
     return rows
 
 
@@ -297,6 +347,7 @@ def read_pcb(path: Path) -> dict:
                 nets.append({"index": index, "offset": offset, "name": fields["NAME"], "unique_id": fields.get("UNIQUEID")})
             layer_names = {code: board.get(f"LAYER{code}NAME") or name for code, name in V6_LAYER_NAMES.items()}
             pads = pcb_pads(ole, components, nets, layer_names, warnings)
+            cad_rules = pcb_rules(ole, warnings)
         current = os.fstat(handle.fileno())
         if (original.st_size, original.st_mtime_ns) != (current.st_size, current.st_mtime_ns):
             raise ValueError("PCB document changed while evidence was being read")
@@ -304,6 +355,7 @@ def read_pcb(path: Path) -> dict:
             "source": {"filename": path.name, "sha256": digest.hexdigest(), "size_bytes": original.st_size},
             "board": {"kind": board.get("KIND"), "version": board.get("VERSION")},
             "layer_stack": layer_stack(board), "components": components, "nets": nets, "pads": pads,
+            "cad_rules": cad_rules,
             "conflicts": conflicts, "orphan_component_texts": orphan_texts, "warnings": warnings}
 
 

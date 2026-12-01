@@ -236,17 +236,20 @@ function schematicSheet(book,input) {
   const details=[...modules.values()].flatMap(rows=>[...rows].sort((a,b)=>collator.compare(a.ref,b.ref)));
   band(view,5,'已列 '+modules.size+' 个功能模块、'+details.length+' 个位号。');
   const moduleRow=7, detailHeader=moduleRow+modules.size+3, first=detailHeader+1, last=detailHeader+details.length;
-  heading(view,6,['功能模块','图面位号','待确认','模块位置与选型关注点']);
+  heading(view,6,['功能模块','位号总数','不合适','待确认','模块位置与选型关注点']);
   if (modules.size) {
-    const data=[...modules.keys()].map(name=>[name,null,null,input.moduleNotes?.[name]??null]);
+    const data=[...modules.keys()].map(name=>[name,null,null,null,input.moduleNotes?.[name]??null]);
     writeRows(view,moduleRow,data,28);
     const domain='$A$'+first+':$A$'+last, codes='$H$'+first+':$H$'+last;
-    const totals=view.sheet.getRange('B'+moduleRow+':C'+(moduleRow+modules.size-1));
+    const totals=view.sheet.getRange('B'+moduleRow+':D'+(moduleRow+modules.size-1));
     totals.setNumberFormat('0');
     totals.formulas=data.map((_,i)=>[
       '=COUNTIF('+domain+',$A'+(moduleRow+i)+')',
+      '=COUNTIFS('+domain+',$A'+(moduleRow+i)+','+codes+',"不合适")',
       '=COUNTIFS('+domain+',$A'+(moduleRow+i)+','+codes+',"待确认")',
     ]);
+    view.sheet.getRange('C'+moduleRow+':C'+(moduleRow+modules.size-1)).format.fill=colors.red;
+    view.sheet.getRange('D'+moduleRow+':D'+(moduleRow+modules.size-1)).format.fill=colors.edit;
   }
   band(view,detailHeader-1,'逐器件选型评审',{bold:true});
   const labels=['功能模块','位号','计算／复核状态','原理图器件参数','原理图封装','器件用途',
@@ -483,9 +486,11 @@ async function main() {
   book.recalculate();
   if (schematic?.modules) {
     const last=schematic.moduleRow+schematic.modules-1;
-    const values=schematic.view.sheet.getRange('B'+schematic.moduleRow+':C'+last).values;
+    const values=schematic.view.sheet.getRange('B'+schematic.moduleRow+':D'+last).values;
+    const unsuitable=input.schematic.filter(row=>row.decision==='不合适').length;
     const pending=input.schematic.filter(row=>row.decision==='待确认').length;
-    check(values.reduce((n,row)=>n+row[0],0)===schematic.details && values.reduce((n,row)=>n+row[1],0)===pending,
+    check(values.reduce((n,row)=>n+row[0],0)===schematic.details &&
+      values.reduce((n,row)=>n+row[1],0)===unsuitable && values.reduce((n,row)=>n+row[2],0)===pending,
       '原理图模块汇总与逐器件明细不符。');
   }
   if (previewDirectory) {

@@ -16,6 +16,7 @@ GRAPHICS = {
     "4": "text_labels",
     "17": "power_ports",
     "18": "ports",
+    "22": "no_ercs",
     "25": "net_labels",
     "27": "wires",
     "29": "junctions",

@@ -167,7 +167,32 @@ def measured(selection, geometry, scopes):
     raise ValueError(f"未知量测项目 {kind}")
 
 
-def bind_plan(plan, geometry, rules):
+def compare_route_models(native, routed):
+    if not native.get("pcb", {}).get("sha256") or native["pcb"] != routed.get("pcb"):
+        raise ValueError("原生槽与加工槽复测必须使用同一个 PCB 原件。")
+    if native.get("geometry", {}).get("route_model") != "native_cutouts_only":
+        raise ValueError("原生槽对照结果不得包含附加加工图元。")
+    if not routed.get("geometry", {}).get("mechanical_routes") or is_outer_clearance_only(routed):
+        raise ValueError("加工槽对照需要使用已选定的制造开槽图元复测。")
+    def selections(model):
+        return {entry["id"]: tuple(entry.get(key) for key in ("a", "b", "threshold_mm"))
+                for entry in model.get("measurements", [])}
+    if selections(native) != selections(routed):
+        raise ValueError("两种开槽模型的网络、对象范围或搜索门槛不一致。")
+
+
+def display_bounds(result):
+    lower, upper = result.get("lower_mm"), result.get("upper_mm")
+    if lower is not None and upper is not None:
+        return upper if abs(upper - lower) <= 1e-9 else f"{lower:.12g}–{upper:.12g} mm"
+    if lower is not None:
+        return f"≥{lower:.12g} mm"
+    if upper is not None:
+        return f"≤{upper:.12g} mm"
+    return None
+
+
+def bind_plan(plan, geometry, rules, *, native_geometry=None, route_evidence=None, witnesses=None):
     pcb = plan["pcbSafety"]
     outer_only = is_outer_clearance_only(geometry)
     for label in (("pcb", "scopes") if outer_only else ("pcb", "gm1")):
@@ -181,6 +206,11 @@ def bind_plan(plan, geometry, rules):
         note = "本次加工模型采用原生板切口和无镀铜孔。附加机械图元的加工用途待确认。"
         pcb["measurementNote"] = "".join(filter(None, [pcb.get("measurementNote"), note]))
     scopes = {entry["id"]: entry for entry in geometry.get("measurements", [])}
+    if native_geometry is not None:
+        compare_route_models(native_geometry, geometry)
+        if not route_evidence or not route_evidence.strip():
+            raise ValueError("请在 --route-evidence 填写同版制造资料与已选加工槽的对应依据。")
+        native_scopes = {entry["id"]: entry for entry in native_geometry.get("measurements", [])}
     for row in pcb["rows"]:
         selection = row.pop("geometry", None)
         if selection is None:
@@ -199,6 +229,13 @@ def bind_plan(plan, geometry, rules):
                 # Model limitations are not evidence that a company rule is inapplicable.
                 row["applicable"] = None
         result, points, method = measured(selection, geometry, scopes)
+        if native_geometry is not None:
+            native_result, _, _ = measured(selection, native_geometry, native_scopes)
+            row["nativeMeasured"] = display_bounds(native_result)
+            row["confirmedSlotMeasured"] = display_bounds(result)
+            row["slotEvidence"] = route_evidence.strip()
+        if witnesses is not None and selection["kind"] in {"creepage", "clearance"} and result.get("path"):
+            witnesses[row["id"]] = (selection["kind"], result["path"])
         if points:
             row["location"] = "\n".join(filter(None, [row.get("location"), points]))
         else:
@@ -220,13 +257,32 @@ def main():
     parser.add_argument("output", help="供 Excel 生成器使用的 JSON")
     parser.add_argument("--base-review", help="合并已有的三个工作表数据")
     parser.add_argument("--rules", help="本次获准使用的规则目录 JSON")
+    parser.add_argument("--native-geometry", help="以同一 PCB 和范围生成的原生切口对照 JSON")
+    parser.add_argument("--route-evidence", help="同版制造资料的文件、版次及确认开槽的具体位置")
+    parser.add_argument("--figure-pcb", type=Path, help="生成局部证据图使用的同版 PcbDoc")
+    parser.add_argument("--figure-dir", type=Path, help="保存高风险局部 PNG 的新目录")
     args = parser.parse_args()
     output = Path(args.output).resolve()
-    inputs = (args.geometry, args.plan, args.base_review, args.rules)
+    inputs = (args.geometry, args.plan, args.base_review, args.rules, args.native_geometry, args.figure_pcb)
     if any(path and output == Path(path).resolve() for path in inputs):
         parser.error("输出文件须有独立路径。")
+    if bool(args.native_geometry) != bool(args.route_evidence):
+        parser.error("--native-geometry 与 --route-evidence 必须同时提供。")
+    if bool(args.figure_pcb) != bool(args.figure_dir):
+        parser.error("--figure-pcb 与 --figure-dir 必须同时提供。")
     rules = load_rule_catalog(args.rules) if args.rules else load_rule_catalog()
-    result = evaluate_document(bind_plan(read_json(args.plan), read_json(args.geometry), rules['rules']), rules)
+    geometry = read_json(args.geometry)
+    witnesses = {} if args.figure_dir else None
+    result = evaluate_document(bind_plan(
+        read_json(args.plan), geometry, rules['rules'],
+        native_geometry=read_json(args.native_geometry) if args.native_geometry else None,
+        route_evidence=args.route_evidence, witnesses=witnesses,
+    ), rules)
+    if args.figure_dir:
+        from pcb_evidence_image import build_figures
+        figures = build_figures(args.figure_pcb, geometry, result['pcbSafety']['rows'], witnesses, args.figure_dir)
+        if figures:
+            result['pcbSafety']['figures'] = figures
     if args.base_review:
         original = read_json(args.base_review)
         if original["project"] != result["project"]:

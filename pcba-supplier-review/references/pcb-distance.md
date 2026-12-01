@@ -116,9 +116,27 @@ Sheet4 仅用这份几何结果绑定明确针对同一外层和所选对象的�
 
 ```text
 python pcb_distance_review.py geometry.json pcb-plan.json pcb-review.json
-node build-review.mjs --pcb-only pcb-review.json PCB距离初筛.xlsx
+python build-review.py --pcb-only pcb-review.json PCB距离初筛.xlsx
 python pcb_distance_review.py geometry.json pcb-plan.json full-review.json --base-review review.json
-node build-review.mjs full-review.json PCBA初筛.xlsx
+python build-review.py full-review.json PCBA初筛.xlsx
 ```
 
 `review.json` 是按 [工作簿数据规范](workbook.md) 完成初审的前三表数据。`--rules` 可指定获准的新一版规则 JSON。完全使用人工证据时，也可直接用 `pcb_evaluate.py` 将同结构的量测计划转换为 `pcbSafety`。生成后回读复核规则所在页及物理行、证据端点、公式和黄色 OK。工程师复核列留空。
+
+### 加工槽对照和局部证据图
+
+以完全相同的 PcbDoc、绝缘边界、网络选择和量测范围生成两份几何 JSON。原生场景仅使用原生板切口和无镀铜孔。加工场景要有同版制板资料确认的图元选择。将加工场景作为主量测，传入 `--native-geometry`，并在 `--route-evidence` 写清文件版次、加工要求与图元定位。对照列保留原生与加工场景的值或区间。
+
+```text
+python pcb_distance_review.py routed.json pcb-plan.json pcb-review.json --native-geometry native.json --route-evidence "制造资料、版次、页码和加工图元" --figure-pcb board.PcbDoc --figure-dir witness-png
+```
+
+`--figure-pcb` 和 `--figure-dir` 成对使用，需要 `Pillow`。图以相同 PcbDoc 的铜几何绘制，图中红线表示该项证据路径，附端点、图元来源和比例。只有可定位到同一外层两个端点的 NG 或黄色 OK 才生成图；图档或路径覆盖不足时仍保留表内的文字缺口。
+
+### 候选路径和人工复核清单
+
+`pcb_geometry.py` 的 scope 可加 `"path_witnesses": {"same_face": true}`。脚本对候选端点构造位于当前模型板面内的折线路径，输出 `measurements[].path_witnesses`。该路径为给定轮廓和端点的候选上界。现有量测上下界和判定保持独立。
+
+跨面候选可在 `path_witnesses.cross_face` 指定板壁厚度上界 `wall_thickness_upper_mm`、`thickness_evidence` 和 `portals`。每个已确认绝缘壁点含 `boundary_id`（`board_edge` 或已量测开口 ID）、原档 `xy_mm`、`insulating_wall: true` 及 `evidence`。跨面候选由两侧板面路径及该壁点路径组成，覆盖范围为指定壁点与当前模型，仍应复核真实侧壁和制造条件。
+
+在范围 JSON 顶层设 `include_review_candidates: true` 可输出无网名铜和开孔候选。工艺孔、安装件、磁芯和浮置导体的电气作用须有同版制造或装配证据。`include_relative_coordinates: true` 在原生全局坐标旁增加以 BoardRegions 外接框左下角为参考的相对坐标。报告保留参考原点，可回算全局位置。

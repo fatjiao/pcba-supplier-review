@@ -49,7 +49,7 @@ def text_fields(blob):
     return {**fields, **utf8}
 
 
-def records(ole, name, record_type=None, blocks=1):
+def records(ole, name, record_type=None, blocks=1, *, untyped_prefix_bytes=0):
     header_name, data_name = f"{name}/Header", f"{name}/Data"
     if not ole.exists(header_name) or not ole.exists(data_name):
         raise ValueError(f"Unsupported PCB document: required stream {name} is absent")
@@ -58,7 +58,8 @@ def records(ole, name, record_type=None, blocks=1):
         raise ValueError(f"Truncated PCB record count in {header_name}")
     data = ole.openstream(data_name).read()
     count = integer(header)
-    if count * (4 * blocks + (record_type is not None)) > len(data):
+    prefix_bytes = 1 if record_type is not None else untyped_prefix_bytes
+    if count * (4 * blocks + prefix_bytes) > len(data):
         raise ValueError(f"PCB record count exceeds available bytes in {data_name}")
     position = 0
     for index in range(count):
@@ -66,7 +67,7 @@ def records(ole, name, record_type=None, blocks=1):
         if record_type is not None:
             if position >= len(data) or data[position] != record_type:
                 raise ValueError(f"Unexpected record type in {name}[{index}] at {position}")
-            position += 1
+        position += prefix_bytes
         values = []
         for _ in range(blocks):
             if position + 4 > len(data):

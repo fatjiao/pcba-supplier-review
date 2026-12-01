@@ -11,7 +11,8 @@ python scripts/read-altium.py --sch 'D:\PCBA\Control.SchDoc' --pcb 'D:\PCBA\Cont
 
 ## 用证据填报告
 
-- SCH 从二进制 `FileHeader` 读取器件、位号、参数、当前及候选 PCB 模型、引脚、导线、连接点、网络标签和端口。保留文件、记录序号、字节偏移和图面坐标。按引脚端点和导线逐项核对局部图面连接。相同位号跨文件或存在多个部件时，先核对图页、部件及工程实例。
+- SCH 从二进制 `FileHeader` 读取器件、位号、参数、当前及候选 PCB 模型、引脚、导线、连接点、网络标签、端口及 No ERC。`RECORD=22` 收录于 `documents[].no_ercs`，保留坐标、`ISACTIVE`、记录序号和字节偏移。`coverage: source_records_only` 保留 `components[].pins[]` 的各显示模式及各部件的原始记录。
+- 原理图派生证据按组件的 `DISPLAYMODE` 和 `CURRENTPARTID` 匹配引脚的 `OWNERPARTDISPLAYMODE` 和 `OWNERPARTID`。模式缺省为 `0`，部件缺省为 `1`，`OWNERPARTID=0` 表示同模式的共享脚。导线支路、无导线点直连、No ERC 引脚、同页网络和子电路候选见 [工程审核取证工具](engineering-review.md#原理图支路算式和图面定位)。相同位号跨文件或存在多个部件时，按图页、部件和工程实例复核。
 - PCB 从 `Components6`、`Texts6`、`Pads6` 和 `Nets6` 读取元件模型、物理位号、源位号、焊盘、网络和坐标。以元件记录编号联接文本及焊盘。物理位号重复、来源号与物理位号有差异、对象无位号时，保留全部原始记录，必要时按焊盘、封装和坐标复核。
 - 报告的位号清单由已枚举的图面对象和 BOM 原行独立生成。PCB 网络名是图档保存的属性，涉及同名铜岛、换页、总线、重复通道、编译遮罩、变体或正式 ERC／DRC 的判断，补充适用的同版网表、规则报告或制造资料。按实际复核证据填写结论。
 
