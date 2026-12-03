@@ -2,7 +2,7 @@
 
 供 VeSync 电子工程师审核供应商提交的原理图、PCB 和 BOM。工程师可在 Windows 本机用具备文件访问和脚本执行能力的 Agent 发起审核，默认直接读取受支持的原生二进制 Altium `.SchDoc` 和 `.PcbDoc`。没有安装 Altium Designer（AD）或没有连接 RDP 的工程师也可以运行。报告可交付为本地 Excel 或飞书电子表格。完整审核交付四张基础表，按需追加「整机协同排查」和「待补充资料清单」。PCB 距离检查也可单独交付。
 
-> **验证状态**　已在新建的 Python 环境中，从解压后的安装包直接读取真实 SCH 和 PCB 图档。双层 PCB 与同版制造资料确认的铣槽 Gerber 已通过开槽、距离、黄色 OK 和 Excel 回读验证。RDP 自动取证仍待真实会话端到端验收。
+> **验证状态**　公开回归使用合成夹具，覆盖原理图子电路、PCB 开孔与距离、黄色 OK、Excel 回读及模拟飞书回读。RDP 自动取证仍待真实会话端到端验收。
 
 ## 已实测的 Agent 和模型
 
@@ -21,6 +21,15 @@
 1. [下载安装包](downloads/pcba-supplier-review.zip?raw=true)，解压后将完整的 [`pcba-supplier-review/`](pcba-supplier-review/) 目录复制到 Codex 的用户级技能目录，保留 `SKILL.md`、`references/` 和 `scripts/`。也可直接从仓库复制该目录。
 2. 按当前 Codex 的用户级目录配置安装。Windows 上可使用 `%USERPROFILE%\.agents\skills\`，安装后应有 `%USERPROFILE%\.agents\skills\pcba-supplier-review\SKILL.md`。若公司环境已配置其他用户级技能目录，使用已配置的位置。[Codex 技能目录说明](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)
 3. 在本机工作区打开 Codex，输入 `$pcba-supplier-review` 调用。列表未出现时重启 Codex 后再查。
+
+## 运行公开回归测试
+
+在包含 `pcba-supplier-review/` 的目录运行以下命令。测试使用合成数据和模拟接口，可在本机离线执行。
+
+```powershell
+python -m pip install olefile shapely gerbonara openpyxl pillow
+python -B -m unittest discover -s pcba-supplier-review/tests
+```
 
 ## 开始一次审核
 
@@ -76,7 +85,7 @@ python pcba-supplier-review/scripts/read-altium.py --sch 'file.SchDoc' --pcb 'fi
 | 本地 Excel（默认） | 指定本地输出目录，或沿用默认的本地输出。 | `.xlsx` 工作簿。 |
 | 飞书电子表格 | 指定飞书输出，可提供报告标题和目标文件夹。 | 可在飞书中打开的原生电子表格链接。 |
 
-两种输出使用相同的审核明细和工作表顺序。飞书模式先在本机生成审核工作簿，再用应用身份生成原生电子表格。支持单板和多板工作簿，例如 3、4、7 或 12 张工作表。飞书版保留图片相关的文字定位，内嵌图片可在本地工作簿中查看。工程师可直接在飞书表格中填报复核结论。
+两种输出使用相同的审核明细和工作表顺序。飞书模式先在本机生成审核工作簿，再用应用身份生成原生电子表格。支持单板和多板工作簿，例如 3、4、7 或 12 张工作表。飞书将局部图嵌入对应的位置单元格，定位标题显示在图片顶部。工程师可直接在飞书表格中填报复核结论。
 
 ```text
 $pcba-supplier-review
@@ -124,7 +133,9 @@ python pcba-supplier-review/scripts/publish-feishu.py 'D:\PCBA\review-output\aud
 python pcba-supplier-review/scripts/pcb_geometry.py --outer-clearance-only --pcb 'board.PcbDoc' --scopes 'scopes.json' --out 'geometry.json'
 ```
 
-公开复核样件采用 Arribada Argos SMD v1.0 四层板，以同版 `GTL` 和 `GBL` 对照顶层和底层铜边。[多层板外层铜边间隙](pcba-supplier-review/references/pcb-distance.md#多层板外层铜边间隙)
+核对外层铜边时，用同版 `GTL` 和 `GBL` 分别对照顶层和底层。文档提供合成范围和铜边计算示例。[多层板外层铜边间隙](pcba-supplier-review/references/pcb-distance.md#多层板外层铜边间隙)
+
+原生 SCH 和 PCB 或同版编译网表可生成初级、次级、桥接中点及未分域的网络候选。每条量测可附有来源的工作电压、CTI、污染等级和涂覆资质，以并列查看 IEC 参考、公司 J/K 和生效限值。载流温升、MLCC 板边及内层几何另有工艺初筛入口。[工程取证工具](pcba-supplier-review/references/engineering-review.md) · [IEC 距离参考与公司 J/K](pcba-supplier-review/references/pcb-distance.md#iec-距离参考与公司-jk)
 
 ## RDP 端到端验收
 
@@ -141,11 +152,13 @@ python pcba-supplier-review/scripts/pcb_geometry.py --outer-clearance-only --pcb
 | 原理图与BOM | 按位号比对原图参数、图示封装、BOM 原描述、原厂型号和原表位置，保留主料、替代料、预留件、单侧位号及无位号物料。 |
 | PCB爬电距离检查 | 分别记录电气间隙、爬电、槽宽和板边距离，保留网络、层、端点、条款、安规限值和公司推荐值。 |
 | 整机协同排查（按需） | 按事项汇总关联位号、已核依据、待整机或其他专业提供的证据、协同角色和状态。确认结论列留给工程师填写。 |
-| 待补充资料清单（按需） | 集中登记需供应商或协同部门补充的资料，按提供方、类别或状态筛选。工程师收件核对列留空。 |
+| 待补充资料清单（按需） | 集中登记需供应商或协同部门补充的定制器件规格书及项目资料，按提供方、类别或状态筛选。工程师收件核对列留空。 |
 
 本地 Excel 工作簿的标题、表头和明细统一使用 Microsoft YaHei 10 pt。使用 `--dashboard` 时，「工程师整改总览」置于首页，汇总待提供的资料行数，并按 `DOC-` 编号提供待补资料明细的跳转。省略 `missingMaterials` 或填写空数组时，工作簿沿用原有表结构。单独检查 PCB 距离时仅输出 PCB 明细和显式启用的总览。[工作簿生成及回读](pcba-supplier-review/references/workbook.md)
 
 图面、网表和器件参数足以定量核对时，先记录工况、算式、结果、限值及裕量。适用项包括稳态应力、分压、RC、光耦 CTR、驱动饱和度、耗散功率、基于典型封装热阻估算的温升 ΔT 和结温 Tj，以及 NTC、保险丝与整流桥的浪涌储能和 I²t 配合。已有依据表明裕量充分时判「合适」。确实影响判断的缺口须指明缺少的输入、受影响的结论和需补的证据。[器件选型判定规则](pcba-supplier-review/references/report.md)
+
+通用市售标准件的规格书由审图方先核对本地资料并自主检索公开原厂资料。查得的关键参数直接写入算式并用于核算。禁止向工程师或供应商索要这类规格书，也禁止列入「待补充资料清单」。清单收纳定制、非标或项目专属器件规格书、版本发布基线、PCB 制板资料与同版编译网表、单板实测证据，以及整机负载、安规、工艺、固件和结构资料。公开检索无果且缺少具体厂商料号或该子型号确无公开资料时，仅精确索要具体放行品牌料号或非公开原厂版次页，并在 `purpose` 说明已查渠道和缺口。[标准件查证流程](pcba-supplier-review/references/engineering-review.md#自主查证标准件规格书)
 
 生成报告时，每项可独立验收的资料填入顶层 `missingMaterials[]`。同一提供方和同一验收要求下的重复请求合并，列全关联位号或范围。每项填写唯一 `DOC-` 编号、类别、优先级、提供方、资料名称、关联位号或范围、补充目的与验收要点、状态。提供方使用一致的角色名称，便于筛选后逐方发出补件请求。[待补充资料字段规范](pcba-supplier-review/references/workbook.md#待补充资料清单)
 

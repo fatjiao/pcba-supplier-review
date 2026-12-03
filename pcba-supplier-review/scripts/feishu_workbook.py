@@ -3,15 +3,20 @@
 from colorsys import hls_to_rgb, rgb_to_hls
 import csv
 from datetime import date, datetime, time, timedelta
+from hashlib import sha256
+from io import BytesIO
 import math
 from pathlib import Path
 from xml.etree import ElementTree
+from zipfile import ZipFile
 
 from openpyxl import load_workbook
 from openpyxl.cell.cell import MergedCell
+from openpyxl.drawing.image import PILImage
 from openpyxl.styles.colors import COLOR_INDEX
 from openpyxl.utils.cell import column_index_from_string, get_column_letter
 from openpyxl.utils.datetime import WINDOWS_EPOCH, to_excel
+from openpyxl.utils.units import EMU_to_pixels
 
 
 THEME_KEYS = ('lt1', 'dk1', 'lt2', 'dk2', 'accent1', 'accent2', 'accent3',
@@ -292,8 +297,54 @@ def _dropdowns(sheet, warnings):
     return dropdowns
 
 
+def _embedded_images(sheet, values, warnings):
+    images = []
+    seen = set()
+    merges = list(sheet.merged_cells.ranges)
+    for image in sheet._images:
+        marker = getattr(image.anchor, '_from', None)
+        if marker is None:
+            warnings.append('源工作表有使用绝对位置的图片，需根据 Excel 原图在飞书中定位。')
+            continue
+        row, col = marker.row + 1, marker.col + 1
+        cell = _area(row, col, row, col)
+        content = values.get((row, col), {})
+        value = content.get('value')
+        reason = None
+        if cell in seen:
+            reason = '同一单元格有多张图'
+        elif any(cell in merge for merge in merges):
+            reason = '图片锚点位于合并区域'
+        elif 'formula' in content or (value is not None and not isinstance(value, str)):
+            reason = '图片锚点含需保留的公式或非文本值'
+        if reason:
+            warnings.append(f'{cell} {reason}，该图片保留在 Excel。')
+        seen.add(cell)
+
+        data = image._data()
+        if image.format != 'png':
+            from PIL import Image
+
+            with BytesIO() as png_output, Image.open(BytesIO(data)) as original:
+                original.convert('RGBA').save(png_output, format='PNG')
+                data = png_output.getvalue()
+        extent = getattr(image.anchor, 'ext', None)
+        width = max(1, EMU_to_pixels(extent.cx)) if extent else image.width
+        height = max(1, EMU_to_pixels(extent.cy)) if extent else image.height
+        images.append({
+            'cell': cell, 'row': row, 'col': col, 'png': data, 'sha256': sha256(data).hexdigest(),
+            'width': width, 'height': height, 'pixel_width': image.width, 'pixel_height': image.height,
+            'label': value if isinstance(value, str) else '', 'publish': reason is None,
+        })
+    return sorted(images, key=lambda image: (image['row'], image['col']))
+
+
 def read_workbook(path: Path) -> list[dict]:
-    """Return typed cell data and a native Feishu presentation spec for each sheet."""
+    """Return typed values, presentation specs and anchored PNG bytes for each sheet."""
+    if PILImage is None:
+        with ZipFile(path) as package:
+            if any(name.startswith('xl/media/') and not name.endswith('/') for name in package.namelist()):
+                raise ValueError('工作簿含有图片，请为当前 Python 安装 Pillow 后再读取。')
     workbook = load_workbook(path, data_only=False, keep_links=False)
     try:
         theme = _theme_colors(workbook.loaded_theme)
@@ -306,8 +357,11 @@ def read_workbook(path: Path) -> list[dict]:
             # not expand the value rectangle or materialize an oversized grid.
             cells = list(sheet._cells.values())
             values = {(cell.row, cell.column): _cell_payload(cell) for cell in cells if cell.value is not None}
-            height = max((row for row, _ in values), default=1)
-            width = max((col for _, col in values), default=1)
+            images = _embedded_images(sheet, values, warnings)
+            image_cells = [(image['row'], image['col']) for image in images if image['publish']]
+            coordinates = (*values, *image_cells)
+            height = max((row for row, _ in coordinates), default=1)
+            width = max((col for _, col in coordinates), default=1)
             matrix = [[values.get((row, col), {}) for col in range(1, width + 1)] for row in range(1, height + 1)]
             formulas = {coord: True for coord, data in values.items() if 'formula' in data}
             formula_ranges = [_area(start, col, min(start + VERIFY_ROWS - 1, last_row), last_col)
@@ -318,6 +372,7 @@ def read_workbook(path: Path) -> list[dict]:
                 'styles': _styles(sheet, cells, theme, warnings), 'filter_range': _filter_range(sheet, warnings),
                 'conditionals': _conditional_rules(sheet, theme, warnings), 'dropdowns': _dropdowns(sheet, warnings),
                 'formula_ranges': formula_ranges, 'image_count': len(sheet._images), 'warnings': warnings,
+                'embedded_images': images,
             })
         return sheets
     finally:

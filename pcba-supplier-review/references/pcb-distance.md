@@ -8,6 +8,22 @@
 
 用原理图及板上连接确认初级、次级、PE、可接触侧和浮置中间节点。按适用条款挑选完整的网络群与局部焊盘，必要时分别检查两个范围。在 G 列原条款定义下确认诸如保险丝前、继电器高低压、Y 电容间距等端点。网络名仅用来定位，归类依据保留电路连接、位号和图页。物理器件外形、线束按压位移、实际焊锡和壳体距离使用实物或同版装配证据。
 
+## IEC 距离参考与公司 J/K
+
+用 [安规网络自动分域](engineering-review.md#安规网络自动分域) 初筛网络，再为每条绝缘路径确认基本或加强绝缘、适用标准、工作电压和材料。需要计算 IEC 参考值时，在量测计划 `pcbSafety.rows[]` 保留 `working_vrms`，并填写 `operating_conditions`。
+
+| 字段 | 输入和依据 |
+| --- | --- |
+| `voltage_evidence`、`working_vpeak`、`peak_evidence` | 相同绝缘路径两端的工作有效值、重复工作峰值及各自的原始记录。 |
+| `material_cti`、`material_evidence` | 裸露爬电路径的板材 CTI 及规格书、BOM 行或测试记录。600 起为 I，400 起为 II，175 起为 IIIa，100 起为 IIIb。 |
+| `pollution_degree`、`pollution_evidence` | 取已选公司条款的污染等级，或用有来源的 1、2、3 指定 IEC 微环境等级。 |
+| `iec_profile` | 缺省为 `iec_60664_1`。项目适用 IEC 60335-1 时可选 `iec_60335_1`。 |
+| `conformal_coating`、`coating_evidence`、`coating_qualification` | 以涂覆文件定位实际受保护路径。填写 `true` 并提供该路径满足 `IEC 60664-3:2016 Type 1` 的资质证据，可附算受保护区 PD1 参考，并列未涂覆 PD2/PD3。 |
+
+`iec_creepage_mm` 与 `iec_clearance_mm` 分列基本及加强绝缘。爬电按 IEC 60664-1 表 F.5 通用材料列或 IEC 60335-1 表 17 所选电压区间计算，按已覆盖的锚点做分段线性插值，适用的加强爬电为基本爬电的两倍。工作峰值间隙按 IEC 60664-1 表 F.8 非均匀电场 Case A，并计入表 F.2 的污染等级下限。加强间隙按加强后的峰值查表。超出包内数据、电压适用区间或材料分组覆盖时，对相应参考字段标明证据缺口。项目的浪涌、海拔、高频、整机和专用 Part 2 条款需按对应规范另核。[IEC 60664-1](https://webstore.iec.ch/en/publication/59671) · [IEC 60335-1](https://webstore.iec.ch/en/publication/61880) · [IEC 60664-3](https://webstore.iec.ch/en/publication/26148)
+
+输出 `company_limit_mm`（J）、`company_recommended_mm`（K）、`iec_reference_mm`、`effective_limit_mm` 和 `effective_status`。生效限值取 J 与适用的未涂覆 IEC 参考的较大值。受保护区 PD1 单独列为参考。Sheet4 的 J/K 和公司判定沿用原有列和含义，IEC 和生效限值的判定写入行备注，并随 JSON 保留详细依据、覆盖与缺口。
+
 ## 识别实际加工槽
 
 - 本机模型起点是 `.PcbDoc` 明确建模的 `Board Cutout` 和无镀铜孔。附加加工槽由同版制板图、制造说明、钻槽表或制造层映射确认，记录适用的图元和加工用途。GM1 等文件名用于定位图档。板框、注记、无镀铜槽、镀通槽和无镀铜孔分别识别。公司开槽宽度条款应用于已确认且适用的隔离槽。
@@ -16,7 +32,7 @@
 
 ## 执行本地测距
 
-随包的 [量测脚本](../scripts/pcb_geometry.py) 提供双层板量测和 [多层外层铜边间隙](#多层板外层铜边间隙)。优先使用 Codex 工作区提供的 Python，依赖为 `olefile` 和 `shapely` 2.x。解析附加加工 Gerber 还需 `gerbonara`。缺少依赖时可用 `python -m pip install --target <本次临时依赖目录> olefile "shapely>=2" gerbonara`，再将该目录加入此次 Python 的模块搜索路径。网络、加工对象和最小厚度取自本次板卡证据。
+随包的 [量测脚本](../scripts/pcb_geometry.py) 提供双层板量测和 [多层外层铜边间隙](#多层板外层铜边间隙)。载流温升、MLCC 板边距离和内层反焊盘初筛的输入见 [PCB 工况与制造证据](engineering-review.md#pcb-工况与制造证据)。优先使用 Codex 工作区提供的 Python，依赖为 `olefile` 和 `shapely` 2.x。解析附加加工 Gerber 还需 `gerbonara`。缺少依赖时可用 `python -m pip install --target <本次临时依赖目录> olefile "shapely>=2" gerbonara`，再将该目录加入此次 Python 的模块搜索路径。网络、加工对象和最小厚度取自本次板卡证据。
 
 ```json
 {
@@ -32,7 +48,7 @@
 }
 ```
 
-选择器可使用精确的 `nets`、`refs`、`pads` 和 `objects`。同一侧同时指定的条件取交集。用 `[{"ref":"U2","pad":"4"}]` 选择焊盘，或用 `[{"stream":"Vias6","index":346}]` 选择零起始的原生图元。`threshold_mm` 用于安排候选搜索，公司的适用限值由规则计算器单独确定。`minimum_board_thickness_mm` 取制造要求的最小板厚，用于双层模式的跨面求证。
+选择器可使用精确的 `nets`、`refs`、`pads` 和 `objects`。同一侧同时指定的条件取交集。用 `[{"ref":"U2","pad":"4"}]` 选择焊盘，或用 `[{"stream":"Vias6","index":1}]` 选择零起始的原生图元。`threshold_mm` 用于安排候选搜索，公司的适用限值由规则计算器单独确定。`minimum_board_thickness_mm` 取制造要求的最小板厚，用于双层模式的跨面求证。
 
 ```text
 python pcb_geometry.py --pcb board.PcbDoc --scopes scopes.json --out geometry.json
@@ -44,19 +60,57 @@ python pcb_geometry.py --pcb board.PcbDoc --scopes scopes.json --out geometry.js
 
 回看输出中的对象数、层别、板外形、原生切口、机械层匹配、铣槽组、镀通槽和结果覆盖。检查最近点的坐标、屏障与相关端点。尚未确认制造开槽时，保留本模型的图档情景和成品证据缺口。筛查多种可能工艺时，为每个情景单独生成量测证据。没有相关匹配、未支持板型或没有覆盖到必要路径时，可用同版 AD 导出的爬电、制造文件或成品测量补充。AD 的常规 Clearance 对象规则与 Creepage Distance 规则分别使用。 [Altium 电气规则](https://www.altium.com/documentation/altium-designer/pcb/design-rule-types/electrical#creepage-distance)
 
+### 绕槽、跨面和浮置导体取证
+
+在双层板的 `scopes[]` 内可按需启用 `path_witnesses` 和 `floating_bridge`。以下数值和对象用于说明配置格式，实际使用同版图档或成品证据。
+
+```json
+{
+  "path_witnesses": {
+    "same_face": true,
+    "cross_face": {
+      "wall_thickness_upper_mm": 1.65,
+      "thickness_evidence": "制板图 Rev A 的板厚上限",
+      "allowed_boundaries": ["board_edge", "board-cutout-3"],
+      "boundary_evidence": {
+        "board_edge": "制板图 Rev A 确认无包边金属",
+        "board-cutout-3": "钻槽表 Rev A 确认该槽未镀铜"
+      }
+    }
+  },
+  "floating_bridge": {
+    "min_segment_mm": 1.0,
+    "conductors": [
+      {
+        "id": "isolated-pad",
+        "evidence": "同版 CAD 及装配图确认的浮置铜",
+        "selector": {"objects": [{"stream": "Pads6", "index": 2}]}
+      }
+    ]
+  }
+}
+```
+
+- 同面路径在名义板面多边形上搜索。固定点对完整纳入可构成更短路径的反射顶点后，`endpoint_route.exact_shortest_mm` 给出定点最短值。铜皮范围的下界来自所选铜边的平面最近距，上界来自输出坐标给出的有效路径。固定锚点的证明范围见 `endpoint_route`，铜皮范围是否精确见外层 `is_exact_on_modeled_polygon`。超过 2,000 个相关顶点时保留已找到的上界并标明搜索限制。
+- 自动跨面搜索在省略 `portals` 时启用。用 `allowed_boundaries` 声明已经确认的绝缘边界，用 `boundary_evidence` 记录各边界证据。可同时提供旧格式的 `portals` 并设置 `auto_boundary_search: true`。结果在 `automatic_boundary_search.best` 给出边界 ID、翻边点及两面路径。该值是逐段采样并局部细化得到的单次翻边上界。自动搜索剔除外层铜占用的边界部分。板厚上限和允许边界来自制造或实测证据。
+- 浮置导体按面计算几何段。CAD 导体使用 `selector` 选定已确认浮置的对象，已确认的装配金属可用 `layer` 与 `outline_xy_mm` 提供平面投影。段长严格小于 `min_segment_mm` 才计为零，工程师按适用条款与污染等级设置阈值。结果给出直达距离、经过的浮置导体、每段扣减及有效距离。[IEC 60664-1](https://webstore.iec.ch/en/publication/107319)
+- 范围文件顶层的 `include_review_candidates: true` 输出开口分类和浮铜清单。可通过 `isolation_bands` 提供原生 mm 坐标的隔离带范围。器件透气孔与安装孔排除在自动隔离槽壁搜索之外，候选安全槽须核对同版制造资料。
+
+Sheet4 判定使用 `layers` 与 `cross_face` 的量测值和上下界。局部图可显示 `path_witnesses` 的绕槽或跨面候选并标明上界。需要将独立证据用于条款判定时，按受影响条款填写手工距离或上下界并附路径和加工依据。
+
 ## 多层板外层铜边间隙
 
 对于能识别铜层顺序的刚性单叠构 Altium 板，使用外层模式测量指定铜对象在顶层或底层的二维边缘距离。过孔按起止层确认在哪一面有铜，并读取该面的环形外径。结果记录原生数据流、图元序号、偏移、网络和最近点。遇到未知层跨度或未支持的焊盘结构时，使用同版 Gerber、独立量测或其他合适的证据补查。
 
-以下范围可用来复算公开四层样件的第一对顶层间隙。外层模式的范围文件只提供铜选择，板厚和铣槽使用各自对应的核查流程。
+以下范围以合成图元编号说明如何选择顶层铜。运行前填写待审图档中对应的编号。板厚和铣槽使用各自对应的核查流程。
 
 ~~~json
 {
   "scopes": [
     {
-      "id": "argos-top-via-track",
-      "a": {"objects": [{"stream": "Vias6", "index": 346}]},
-      "b": {"objects": [{"stream": "Tracks6", "index": 488}]}
+      "id": "example-top-via-track",
+      "a": {"objects": [{"stream": "Vias6", "index": 1}]},
+      "b": {"objects": [{"stream": "Tracks6", "index": 4}]}
     }
   ]
 }
@@ -68,19 +122,9 @@ python pcb_geometry.py --outer-clearance-only --pcb board.PcbDoc --scopes scopes
 
 Sheet4 仅用这份几何结果绑定明确针对同一外层和所选对象的铜边电气间隙。选择 kind 为 `clearance`，layer 为 `top`、`bottom` 或 `same-face`。内层、跨面、爬电、成品板边和加工槽条款使用对应的独立证据。适用条款缺少通过依据时保留 NG 及缺口。网络组的整体结论需选择该条款涉及的全部铜对象。
 
-### 开源四层板复核
+### 外层铜边合成示例
 
-使用 Arribada Argos SMD v1.0，固定提交为 `05ba8d2c6408aaeecd346fc41d2a419715d970c3`，项目许可为 GPL-3.0。以 Altium 原件运行外层模式，再按同版 Gerber 的坐标和口径独立计算。两个坐标系用 X、Y 各 25.4 mm 平移配准。两种方法均使用铜边，Gerber 叠加极性后的局部间隙另做抽点核对。[项目及许可](https://github.com/arribada/argos-smd-hw/tree/05ba8d2c6408aaeecd346fc41d2a419715d970c3) · [原生图档](https://raw.githubusercontent.com/arribada/argos-smd-hw/05ba8d2c6408aaeecd346fc41d2a419715d970c3/module-BGA_RG-4layers_v1.0.PcbDoc) · [同版制造 ZIP](https://raw.githubusercontent.com/arribada/argos-smd-hw/05ba8d2c6408aaeecd346fc41d2a419715d970c3/Project%20Outputs%20for%20BGA_RF-ArticGR/stm32wl-dev_SMD_V1.0_202404/stm32wl-dev_SMD_V1.0.zip)
-
-| 层面 | 原生图元（零起始） | 同版 Gerber 图元（零起始） | 原生（mm） | Gerber（mm） |
-| --- | --- | --- | ---: | ---: |
-| 顶层 | Vias6 #346 ↔ Tracks6 #488 | GTL #751 ↔ #700 | 0.135629 | 0.135713 |
-| 顶层 | Pads6 #115 ↔ Vias6 #161 | GTL #248 ↔ #733 | 0.110019 | 0.109911 |
-| 顶层 | Vias6 #114 ↔ Vias6 #164 | GTL #714 ↔ #736 | 0.242417 | 0.242351 |
-| 底层 | Pads6 #30 ↔ Vias6 #42 | GBL #31 ↔ #112 | 0.279096 | 0.279215 |
-| 底层 | Pads6 #22 ↔ Pads6 #23 | GBL #14 ↔ #15 | 0.832000 | 0.832104 |
-
-五组最大绝对差为 0.000119 mm，其中包括使用逐层外径的过孔。结果用于核对该设计的名义几何和图元对应关系。
+合成顶层过孔的铜外径为 0.8 mm，邻近直走线宽 0.4 mm，过孔中心到走线中心段的垂距为 1.3 mm。垂足位于该线段内，预期铜边间隙为 `1.3 − 0.8 ÷ 2 − 0.4 ÷ 2 = 0.7 mm`。对照同版 Gerber 时，先配准坐标，按实际层面的过孔铜外径和走线口径复核，并计入 Gerber 的叠加极性。
 
 ## 从测距结果生成 Sheet4
 
@@ -131,7 +175,11 @@ python build-review.py full-review.json PCBA初筛.xlsx
 python pcb_distance_review.py routed.json pcb-plan.json pcb-review.json --native-geometry native.json --route-evidence "制造资料、版次、页码和加工图元" --figure-pcb board.PcbDoc --figure-dir witness-png
 ```
 
-`--figure-pcb` 和 `--figure-dir` 成对使用，需要 `Pillow`。图以相同 PcbDoc 的铜几何绘制，图中红线表示该项证据路径，附端点、图元来源和比例。只有可定位到同一外层两个端点的 NG 或黄色 OK 才生成图；图档或路径覆盖不足时仍保留表内的文字缺口。
+生成局部图时成对传入 `--figure-pcb` 和 `--figure-dir`，并安装 `Pillow`。PcbDoc 与主量测 JSON 的 SHA-256 须一致。仅使用原生切口和无镀铜孔时，使用相同的两个出图参数即可。
+
+有定位几何的 NG 和黄色 OK 自动出图，覆盖同层直线、绕槽折线、跨面源面与目标面、铜边至板边和有中心线的已确认槽宽。图中用青绿和琥珀标出两侧铜对象，用红线和端点标出证据路径，并标注周边器件位号、距离及其上下界口径。整板缩略图用红框标出视窗。跨面有候选翻边路径时显示两侧板面和翻边点。仅有端点或平面投影时标明定位口径，表内保留量测缺口。
+
+`pcbSafety.figures[]` 输出 `rowId`、`path`、`source` 和 `inlineLabel`。标签优先用器件位号与引脚号，并以板外形包围框左下角为原点显示相对坐标，单位 mm。Sheet4 的位置列用单行文字和图，备注列精简记录网络、层、图元编号以及无图元编号的定位点。完整原生坐标可在 `source` 回查。[工作簿嵌图与回读](workbook.md#回读验收)
 
 ### 候选路径和人工复核清单
 

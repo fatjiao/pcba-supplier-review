@@ -15,6 +15,7 @@ python scripts/read-altium.py --sch 'D:\PCBA\Control.SchDoc' --pcb 'D:\PCBA\Cont
 - 原理图派生证据按组件的 `DISPLAYMODE` 和 `CURRENTPARTID` 匹配引脚的 `OWNERPARTDISPLAYMODE` 和 `OWNERPARTID`。模式缺省为 `0`，部件缺省为 `1`，`OWNERPARTID=0` 表示同模式的共享脚。导线支路、无导线点直连、No ERC 引脚、同页网络和子电路候选见 [工程审核取证工具](engineering-review.md#原理图支路算式和图面定位)。相同位号跨文件或存在多个部件时，按图页、部件和工程实例复核。
 - PCB 从 `Components6`、`Texts6`、`Pads6` 和 `Nets6` 读取元件模型、物理位号、源位号、焊盘、网络和坐标。以元件记录编号联接文本及焊盘。物理位号重复、来源号与物理位号有差异、对象无位号时，保留全部原始记录，必要时按焊盘、封装和坐标复核。
 - 报告的位号清单由已枚举的图面对象和 BOM 原行独立生成。PCB 网络名是图档保存的属性，涉及同名铜岛、换页、总线、重复通道、编译遮罩、变体或正式 ERC／DRC 的判断，补充适用的同版网表、规则报告或制造资料。按实际复核证据填写结论。
+- 可对 SCH 局部网表与 PCB 焊盘网络运行 [安规网络自动分域](engineering-review.md#安规网络自动分域)，也可传入同版编译网表。按输出的器件、端点和种子证据确认隔离边界，矛盾和未知分量留待工程复核。
 
 直读支持已验证的 OLE 二进制格式，也按文件内容识别采用该格式的 `.sch`。其他存储格式、厂商自定义对象或缺失图元按错误和诊断记录受影响范围，再找同版 PDF、网表、属性表或已授权 AD 补证。图档证据 JSON 用于审核取证，工程师可按原有方式输出 [Excel](workbook.md) 或 [飞书电子表格](feishu.md)。
 
@@ -28,4 +29,4 @@ python scripts/read-altium.py --sch 'D:\PCBA\Control.SchDoc' --pcb 'D:\PCBA\Cont
 python scripts/pcb_geometry.py --outer-clearance-only --pcb 'board.PcbDoc' --scopes 'scopes.json' --out 'geometry.json'
 ```
 
-结果用于指定的外层间隙项。多层板的爬电、内层间距、跨面路径、实际板边和槽需另有对应证据。公开样件 Arribada Argos SMD v1.0 的顶层、底层铜边可分别与同版 `GTL`、`GBL` 对照。[多层板外层铜边间隙](pcb-distance.md#多层板外层铜边间隙)
+结果用于指定的外层间隙项。多层板的爬电、内层间距、跨面路径、实际板边和槽需另有对应证据。顶层、底层铜边可分别与同版 `GTL`、`GBL` 对照。[多层板外层铜边间隙](pcb-distance.md#多层板外层铜边间隙)

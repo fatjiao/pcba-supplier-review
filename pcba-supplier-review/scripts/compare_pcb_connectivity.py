@@ -1,9 +1,10 @@
-"""Enrich Sheet3 and compare native or compiled SCH pin groups with PCB pads."""
+"""Compare SCH and PCB connectivity, enrich Sheet3, or estimate safety domains."""
 
 import argparse
 from collections import Counter, defaultdict
 import json
 from pathlib import Path
+import re
 from runpy import run_path
 
 
@@ -55,8 +56,9 @@ def enrich(row, by_ref, schematic_package):
     return {**row, **matches, "threeWayStatus": state}
 
 
-def compiled_comparison(compiled, pcb, by_source):
-    if compiled.get("pcb_sha256") != pcb.get("source", {}).get("sha256") or not compiled.get("publication_evidence"):
+def compiled_net_terminals(compiled, pcb):
+    pcb_sha256 = pcb.get("source", {}).get("sha256")
+    if not pcb_sha256 or compiled.get("pcb_sha256") != pcb_sha256 or not compiled.get("publication_evidence"):
         raise ValueError("编译网表必须记录已核对的同版发布依据和 PCB 原件 SHA-256。")
     expected = {}
     assigned = {}
@@ -69,6 +71,11 @@ def compiled_comparison(compiled, pcb, by_source):
             raise ValueError(f"网络 {name} 缺端点或端点重复归网。")
         expected[name] = terminals
         assigned.update(dict.fromkeys(terminals, name))
+    return expected, assigned
+
+
+def compiled_comparison(compiled, pcb, by_source):
+    expected, assigned = compiled_net_terminals(compiled, pcb)
 
     by_owner = {item["index"]: item for item in pcb["components"]}
     actual = defaultdict(list)
@@ -404,12 +411,237 @@ def sheet3_net_diffs(native):
     return by_ref
 
 
+PRIMARY_SEED = re.compile(r"(?:ACL|ACN)(?:[-_]\d+)?|L|N|HV|VBUS|DC[+-]")
+SECONDARY_SEED = re.compile(r"(?:1V[258]|2V5|3V3|[359]V|(?:12|15|18|24|36|48)V)(?:CC\d*)?|VDD|VCC|GND")
+OPTO_REF = re.compile(r"(?:U|PC|OC)\d+[A-Z]*")
+OPTO_VALUE = re.compile(r"(?<!\d)(?:817|1019|357)(?!\d)|OPTO[-_ ]?(?:ISO|COUPLER)", re.I)
+BARRIER_REFS = (("transformer", r"T\d+[A-Z]*"), ("y_capacitor", r"CY\d+[A-Z]*"),
+                ("relay", r"(?:RY|K)\d+[A-Z]*"), ("x_capacitor", r"CX\d+[A-Z]*"))
+
+
+def safety_graph_inputs(pcb, sheets, compiled):
+    """Keep distinct PCB net indices and corroborate schematic aliases by pin membership."""
+    comments = defaultdict(set)
+    for sheet in sheets:
+        for part in sheet["components"]:
+            if part.get("comment"):
+                comments[key(part["ref"])].add(part["comment"])
+
+    def component(ref, part=None):
+        part = part or {}
+        values = comments[key(ref)] | {part[field] for field in ("source_comment", "source_library_reference")
+                                       if part.get(field)}
+        return {"ref": ref, "values": sorted(values), "pcb_component_index": part.get("index"),
+                "pins_by_net": defaultdict(set)}
+
+    aliases = defaultdict(list)
+    unmapped = []
+    if compiled is not None:
+        expected, _ = compiled_net_terminals(compiled, pcb)
+        _, by_source = component_lookup(pcb)
+        nets = dict(enumerate(expected))
+        parts = {}
+        for net, name in nets.items():
+            for ref, pin in sorted(expected[name]):
+                if ref not in parts:
+                    owners = by_source[ref]
+                    parts[ref] = component(ref.upper(), owners[0] if len(owners) == 1 else None)
+                parts[ref]["pins_by_net"][net].add(pin)
+        return nets, parts, aliases, unmapped
+
+    nets = {row["index"]: row.get("name") or f"PCB_NET_{row['index']}" for row in pcb.get("nets", [])}
+    pcb_parts = {part["index"]: part for part in pcb["components"]}
+    parts = {index: component(part.get("source_ref") or part.get("physical_ref")
+                              or part.get("component_designator"), part) for index, part in pcb_parts.items()}
+    sch_nets, sch_pins, mechanical, _ = native_schematic_nets(sheets)
+    mechanical_refs = {key(pin["ref"]) for pin in mechanical} - {ref for ref, _ in sch_pins}
+    _, by_source = component_lookup(pcb)
+    nets_by_terminal = defaultdict(set)
+    for pad in pcb["pads"]:
+        net, owner = pad["net_index"], pad["owner_index"]
+        if net is None:
+            continue
+        nets.setdefault(net, pad.get("net") or f"PCB_NET_{net}")
+        if owner is None or owner not in parts or key(parts[owner]["ref"]) in mechanical_refs:
+            continue
+        if pad.get("pad") is not None:
+            parts[owner]["pins_by_net"][net].add(str(pad["pad"]))
+            source = key(pcb_parts[owner].get("source_ref"))
+            if source and len(by_source[source]) == 1:
+                nets_by_terminal[source, key(pad["pad"])].add(net)
+
+    for sch_net in sch_nets:
+        label = sch_net["explicit_name"]
+        if not label:
+            continue
+        terminals = sch_net["terminals"]
+        matches = [nets_by_terminal[endpoint] for endpoint in terminals]
+        pcb_nets = set().union(*matches)
+        evidence = {"name": label, "schematic_terminal_count": len(terminals),
+                    "matched_terminal_count": sum(bool(match) for match in matches)}
+        if len(pcb_nets) == 1 and all(matches):
+            net = next(iter(pcb_nets))
+            if key(label) != key(nets[net]):
+                aliases[net].append(evidence)
+        else:
+            unmapped.append({**evidence, "pcb_net_indices": sorted(pcb_nets)})
+    return nets, parts, aliases, unmapped
+
+
+def safety_components(nets, parts, removed):
+    """Connected network components after node removal from the bipartite graph."""
+    members = defaultdict(list)
+    for owner, part in parts.items():
+        if owner not in removed:
+            for net in part["pins_by_net"]:
+                members[net].append(owner)
+    groups = []
+    net_group = {}
+    visited_parts = set()
+    for first in sorted(nets):
+        if first in net_group:
+            continue
+        group = []
+        group_index = len(groups)
+        queue = [first]
+        net_group[first] = group_index
+        for net in queue:
+            group.append(net)
+            for owner in members[net]:
+                if owner in visited_parts:
+                    continue
+                visited_parts.add(owner)
+                for neighbor in parts[owner]["pins_by_net"]:
+                    if neighbor not in net_group:
+                        net_group[neighbor] = group_index
+                        queue.append(neighbor)
+        groups.append(sorted(group))
+    return groups, net_group
+
+
+def safety_seeds(names):
+    seeds = []
+    for name in names:
+        upper = name.strip().upper()
+        if PRIMARY_SEED.fullmatch(upper):
+            seeds.append({"net": name, "domain": "primary", "strength": "anchor"})
+        elif SECONDARY_SEED.fullmatch(upper):
+            seeds.append({"net": name, "domain": "secondary", "strength": "anchor"})
+        elif upper == "GND1":
+            seeds.append({"net": name, "domain": "primary", "strength": "naming_hint"})
+    return seeds
+
+
+def safety_seed_domain(seeds):
+    anchors = {seed["domain"] for seed in seeds if seed["strength"] == "anchor"}
+    candidates = {seed["domain"] for seed in seeds}
+    if len(anchors) > 1:
+        return "unassigned", "conflicting_anchor_seeds"
+    if anchors:
+        return next(iter(anchors)), "anchor_overrides_naming_hint" if len(candidates) > 1 else "anchor_seeds"
+    if candidates:
+        return next(iter(candidates)), "naming_hint_only"
+    return "unassigned", "no_seed"
+
+
+def safety_barriers(nets, parts, seeds_by_net):
+    cuts = {}
+    possible_optos = []
+    for owner, part in parts.items():
+        ref = (part["ref"] or "").strip().upper()
+        if len(part["pins_by_net"]) < 2:
+            continue
+        kind = next((kind for kind, pattern in BARRIER_REFS if re.fullmatch(pattern, ref)), None)
+        if kind:
+            cuts[owner] = (kind, "reference_designator")
+        elif OPTO_REF.fullmatch(ref):
+            if any(OPTO_VALUE.search(value) for value in part["values"]):
+                cuts[owner] = ("optocoupler", "part_value_or_library")
+            elif len(part["pins_by_net"]) >= 4:
+                possible_optos.append(owner)
+
+    # Evaluate candidates against the same baseline, independent of component order.
+    baseline = set(cuts)
+    for owner in possible_optos:
+        groups, net_group = safety_components(nets, parts, baseline | {owner})
+        contacts = Counter(net_group[net] for net in parts[owner]["pins_by_net"])
+        sides = set()
+        for group, count in contacts.items():
+            if count < 2:
+                continue
+            group_seeds = [seed for net in groups[group] for seed in seeds_by_net[net]
+                           if seed["strength"] == "anchor"]
+            sides.add(safety_seed_domain(group_seeds)[0])
+        if sides >= {"primary", "secondary"}:
+            cuts[owner] = ("optocoupler", "articulation_between_primary_and_secondary")
+    return cuts
+
+
+def bridge_reason(index, group, domains, cuts_by_group, parts):
+    group_nets = set(group)
+    capacitors = [set(parts[owner]["pins_by_net"]) - group_nets
+                  for owner, kind, neighboring in cuts_by_group[index]
+                  if kind in {"x_capacitor", "y_capacitor"} and neighboring and len(parts[owner]["pins_by_net"]) == 2]
+    if len(capacitors) >= 2 and len(set().union(*capacitors)) >= 2:
+        return "series_safety_capacitors"
+    for _, kind, neighboring in cuts_by_group[index]:
+        if kind == "relay" and len(group) == 1 and {domains[other] for other in neighboring} >= {"primary", "secondary"}:
+            return "relay_island_candidate"
+    return None
+
+
+def partition_safety_domains(pcb, *, sheets=(), compiled=None):
+    """Infer safety domains from pin-to-net membership and preserve the classification evidence."""
+    nets, parts, aliases, unmapped = safety_graph_inputs(pcb, sheets, compiled)
+    names_by_net = {net: [name, *(alias["name"] for alias in aliases[net])] for net, name in nets.items()}
+    seeds_by_net = {net: safety_seeds(names) for net, names in names_by_net.items()}
+    cuts = safety_barriers(nets, parts, seeds_by_net)
+    groups, net_group = safety_components(nets, parts, cuts)
+    group_seeds = [[seed for net in group for seed in seeds_by_net[net]] for group in groups]
+    labels = [safety_seed_domain(seeds) for seeds in group_seeds]
+    seed_domains = [domain for domain, _ in labels]
+    cuts_by_group = defaultdict(list)
+    for owner, (kind, _) in cuts.items():
+        linked = {net_group[net] for net in parts[owner]["pins_by_net"]}
+        for index in linked:
+            cuts_by_group[index].append((owner, kind, linked - {index}))
+
+    domains = {name: [] for name in ("primary", "secondary", "bridge_midpoint", "unassigned")}
+    connected = []
+    for index, group in enumerate(groups):
+        domain, reason = labels[index]
+        if reason == "no_seed" and (bridge := bridge_reason(index, group, seed_domains, cuts_by_group, parts)):
+            domain, reason = "bridge_midpoint", bridge
+        domains[domain].extend(name for net in group for name in names_by_net[net])
+        connected.append({"id": index, "domain": domain, "reason": reason, "seeds": group_seeds[index],
+                          "cut_refs": sorted(parts[owner]["ref"] for owner, _, _ in cuts_by_group[index]),
+                          "nets": [{"name": nets[net], "pcb_net_index": net if compiled is None else None,
+                                    "schematic_aliases": aliases[net]} for net in group]})
+
+    barriers, couplings = [], []
+    for owner, (kind, reason) in sorted(cuts.items(), key=lambda item: (parts[item[0]]["ref"], item[0])):
+        part = parts[owner]
+        terminals = [{"net": nets[net], "pins": sorted(pins), "connected_component_id": net_group[net],
+                      "domain": connected[net_group[net]]["domain"]} for net, pins in sorted(part["pins_by_net"].items())]
+        result = {"ref": part["ref"], "kind": kind, "reason": reason, "values": part["values"],
+                  "pcb_component_index": part["pcb_component_index"], "terminals": terminals}
+        (couplings if kind == "x_capacitor" else barriers).append(result)
+    domains = {domain: sorted(set(names), key=lambda name: (key(name), name)) for domain, names in domains.items()}
+    return {"source": "compiled" if compiled is not None else "native_pcb_with_schematic_aliases" if sheets else "native_pcb",
+            "barrier_components": barriers, "coupling_components": couplings, "domains": domains,
+            "connected_components": connected, "unassigned_nets": domains["unassigned"],
+            "unmapped_schematic_labels": unmapped,
+            "scope": "按器件与网络关系推定分域。隔离器件与桥接中点为审核候选，需核对引脚分组、发布关系及实际绝缘。"
+                     "原生模式按 PCB 网络索引保留焊盘网络分组，原理图提供完全映射的标签别名。"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("design", type=Path, help="read-altium.py 输出的原生证据")
     parser.add_argument("--review", type=Path, help="已有 review.json，追加 Sheet3 PCB 字段")
     parser.add_argument("--compiled", type=Path, help="经发布关系核对的编译网表 JSON")
     parser.add_argument("--sch-evidence", type=Path, help="schematic_review_evidence.py 输出的图页几何证据")
+    parser.add_argument("--partition-safety-domains", action="store_true", help="追加一次、二次、桥接中点与未分域取证")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     inputs = [file.resolve() for file in (args.design, args.review, args.compiled, args.sch_evidence) if file]
@@ -424,8 +656,10 @@ def main():
         packages = {key(row.get("ref")): row.get("package") for row in result["schematic"]}
         result["comparison"] = [enrich(row, by_ref, packages.get(key(row.get("ref"))))
                                 for row in result["comparison"]]
-    if args.compiled:
-        result["compiledPcbConnectivity"] = compiled_comparison(read(args.compiled), pcb, by_source)
+    compiled = read(args.compiled) if args.compiled else None
+    if compiled is not None:
+        result["compiledPcbConnectivity"] = compiled_comparison(compiled, pcb, by_source)
+    sheets = []
     documents = design.get("schematic", {}).get("documents", [])
     if args.sch_evidence or documents:
         if args.sch_evidence:
@@ -440,6 +674,8 @@ def main():
             for row in result["comparison"]:
                 if key(row.get("ref")) in diffs:
                     row["pcbNetDiff"] = diffs[key(row["ref"])]
+    if args.partition_safety_domains:
+        result["safetyDomains"] = partition_safety_domains(pcb, sheets=sheets, compiled=compiled)
     args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 

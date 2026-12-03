@@ -11,8 +11,12 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from urllib.parse import quote
 from zipfile import BadZipFile
+
+
+VALUE_BLOCK_ROWS = 30
 
 
 def json_text(data):
@@ -61,11 +65,18 @@ class Feishu:
                             "--params", json_text({"valueRenderOption": "UnformattedValue"}))
         return response["valueRange"]
 
-    def run(self, domain, operation, *args, payload=None):
+    def image(self, target, item):
+        name = f"{item['cell']}-{item['sha256'][:12]}.png"
+        with TemporaryDirectory(prefix="pcba-feishu-") as directory:
+            (Path(directory) / name).write_bytes(item["png"])
+            return self.run("sheets", "+cells-set-image", *target, "--range", item["cell"],
+                            "--image", name, cwd=directory)
+
+    def run(self, domain, operation, *args, payload=None, cwd=None):
         completed = subprocess.run(
             [self.cli, domain, operation, *args, "--as", "bot", "--format", "json"],
             input=json_text(payload) if payload is not None else "",
-            capture_output=True, encoding="utf-8", timeout=180, check=False,
+            capture_output=True, encoding="utf-8", timeout=180, check=False, cwd=cwd,
         )
         result = {}
         for stream in (completed.stdout, completed.stderr):
@@ -192,9 +203,28 @@ def styles_batches(styles):
 def value_blocks(sheet):
     last_column = sheet["range"].split(":")[-1].rstrip("0123456789")
     rows = sheet["cells"]
-    for offset in range(0, len(rows), 30):
-        block = rows[offset:offset + 30]
+    for offset in range(0, len(rows), VALUE_BLOCK_ROWS):
+        block = rows[offset:offset + VALUE_BLOCK_ROWS]
         yield f"A{offset + 1}:{last_column}{offset + len(block)}", block
+
+
+def report_fingerprint(title, folder, sheets):
+    content = []
+    for sheet in sheets:
+        metadata = {key: value for key, value in sheet.items() if key != "embedded_images"}
+        # Keep existing receipts valid for no-image reports. Image hashes bind
+        # the receipt to the PNG bytes without serializing them into the state.
+        if sheet.get("embedded_images"):
+            metadata["embedded_images"] = [{key: value for key, value in image.items() if key != "png"}
+                                           for image in sheet["embedded_images"]]
+        content.append(metadata)
+    return hashlib.sha256(json_text([1, title, folder, content]).encode("utf-8")).hexdigest()
+
+
+def publish_image(api, receipt, target, sheet_name, image):
+    # A completed legacy image step may have replaced the image with text.
+    step = f"{sheet_name}:embed-image:{image['cell']}"
+    receipt.step(step, lambda: api.image(target, image))
 
 
 def comparison_range(value):
@@ -296,6 +326,26 @@ def equivalent(expected, actual):
     return expected == actual
 
 
+def verify_image(api, target, name, image):
+    cell = image["cell"]
+    result = api.call("+cells-get", *target, "--range", cell, "--include", "value")
+    ranges = result.get("ranges") or []
+    if result.get("has_more") or len(ranges) != 1 or ranges[0].get("truncated"):
+        raise ValueError(f"{name} {cell} 的单元格图片回读不完整。")
+    block = ranges[0]
+    if block.get("row_indices") != [image["row"]] or block.get("col_indices") != [cell.rstrip("0123456789")]:
+        raise ValueError(f"{name} {cell} 的单元格图片回读范围不符。")
+    rows = block.get("cells") or []
+    value = rows[0][0] if rows and rows[0] else None
+    segments = value.get("rich_text") if isinstance(value, dict) else None
+    if not isinstance(segments, list) or not any(
+        isinstance(segment, dict) and segment.get("type") == "embed-image"
+        and isinstance(segment.get("image_token"), str) and segment["image_token"].strip()
+        for segment in segments
+    ):
+        raise ValueError(f"{name} {cell} 缺少预期的单元格图片。")
+
+
 def verify_sheet(api, locator, sheet, remote):
     name = sheet["name"]
     target = (*locator, "--sheet-id", remote["sheet_id"])
@@ -311,7 +361,8 @@ def verify_sheet(api, locator, sheet, remote):
         actual = next((remote[key] for key in aliases if key in remote), 0)
         if actual != freeze.get(axis, 0):
             raise ValueError(f"{name} 的冻结范围与 Excel 不一致。")
-    for area, expected_rows in value_blocks(sheet):
+    images = {(image["row"], image["col"]): image for image in sheet.get("embedded_images", []) if image["publish"]}
+    for offset, (area, expected_rows) in enumerate(value_blocks(sheet)):
         data = api.values(locator[1], remote["sheet_id"], area)
         actual_rows = data.get("values") or []
         if len(actual_rows) > len(expected_rows) or (data.get("range") and comparison_range(data["range"]) != area):
@@ -319,11 +370,16 @@ def verify_sheet(api, locator, sheet, remote):
         for row_index, expected_row in enumerate(expected_rows):
             actual_row = actual_rows[row_index] if row_index < len(actual_rows) else []
             actual_row = actual_row or []
+            row = offset * VALUE_BLOCK_ROWS + row_index + 1
             for col_index, expected in enumerate(expected_row):
+                if (row, col_index + 1) in images:
+                    continue
                 actual = actual_row[col_index] if col_index < len(actual_row) else None
                 if "formula" not in expected and not equivalent(expected.get("value"), actual):
                     raise ValueError(f"{name} {area} 第 {row_index + 1} 行第 {col_index + 1} 列内容不符。")
 
+    for image in images.values():
+        verify_image(api, target, name, image)
     if sheet["formula_ranges"]:
         for area in sheet["formula_ranges"]:
             verify_formulas(api, target, sheet, area)
@@ -380,6 +436,10 @@ def publish(api, receipt, title, folder, sheets):
                 payload=[{"sheet_id": cloud["sheet_id"], "range": area, "cells": block}],
             ), 1))
         format_sheet(api, receipt, locator, sheet, cloud["sheet_id"])
+        target = (*locator, "--sheet-id", cloud["sheet_id"])
+        for image in sheet.get("embedded_images", []):
+            if image["publish"]:
+                publish_image(api, receipt, target, name, image)
         print(f"飞书表格已写入 {name}", file=sys.stderr, flush=True)
 
     cloud_sheets = api.call("+workbook-info", *locator)["sheets"]
@@ -408,7 +468,7 @@ def main():
         title = args.title or source.stem
         sheets = read_workbook(source)
         # Fingerprint the public report content rather than Excel package timestamps.
-        fingerprint = hashlib.sha256(json_text([1, title, args.folder_token, sheets]).encode("utf-8")).hexdigest()
+        fingerprint = report_fingerprint(title, args.folder_token, sheets)
         summary = [{"name": sheet["name"], "range": sheet["range"], "images": sheet["image_count"],
                     "warnings": sheet.get("warnings", [])} for sheet in sheets]
         result = {"identity": "bot", "title": title, "sheets": summary}

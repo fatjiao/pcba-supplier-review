@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from math import hypot
 from pathlib import Path
 
 from pcb_evaluate import evaluate_document, load_rule_catalog
@@ -26,7 +27,8 @@ def anchor(obj):
 
 
 def endpoints(record):
-    return " → ".join(anchor(record[key]) for key in ("a", "b") if record.get(key))
+    return " → ".join(anchor(record[key].get("anchor", record[key]))
+                      for key in ("a", "b") if record.get(key))
 
 
 def minimum(records):
@@ -129,7 +131,7 @@ def measured(selection, geometry, scopes):
         if outer_only:
             label = outer_scope_label(scope, layer, scopes[scope])
             location = f"{label}\n{points}" if points else f"{label}\n当前范围未获得可定位的最短端点"
-            return result, location, f"{label}。判定限于此范围内的同面外层铜边。"
+            return result, location, "判定限于指定范围内的同面外层铜边。"
         scope_type = "板面爬电" if kind == "creepage" else "同层铜边电气间隙"
         return result, points, f"PCB 名义几何，{scope_type}，范围 {scope} / {layer}。"
     if kind == "outline":
@@ -163,7 +165,8 @@ def measured(selection, geometry, scopes):
         if route.get("gm1_object") is not None:
             source = (geometry.get("gm1") or {}).get("filename") or "加工 Gerber"
             traces.append(f"{source} #{route['gm1_object']} D{route['aperture']}")
-        return {"lower_mm": width, "upper_mm": width}, " / ".join(traces), "已确认隔离槽图元的名义加工宽度。"
+        result = {"lower_mm": width, "upper_mm": width, "path": slot_width_path(route)}
+        return result, " / ".join(traces), "已确认隔离槽图元的名义加工宽度。"
     raise ValueError(f"未知量测项目 {kind}")
 
 
@@ -189,6 +192,62 @@ def display_bounds(result):
         return f"≥{lower:.12g} mm"
     if upper is not None:
         return f"≤{upper:.12g} mm"
+    return None
+
+
+def slot_width_path(route):
+    centerline = route.get("centerline_mm") or []
+    if not centerline:
+        return None
+    segments = [(start, end) for start, end in zip(centerline, centerline[1:]) if start != end]
+    start, end = segments[len(segments) // 2] if segments else (centerline[0], centerline[0])
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    length = hypot(dx, dy)
+    normal = (-dy / length, dx / length) if length else (1, 0)
+    center = [(left + right) / 2 for left, right in zip(start, end)]
+    width = route["width_mm"]
+    points = [[value + sign * axis * width / 2 for value, axis in zip(center, normal)] for sign in (-1, 1)]
+    return {"mm": width, "path_xy_mm": points,
+            "a": {"layer": "top", "ref": "槽边 A", "xy_mm": points[0]},
+            "b": {"layer": "top", "ref": "槽边 B", "xy_mm": points[1]}}
+
+
+def figure_witness(selection, result, scopes):
+    """Fill display-only geometry without changing the paths or bounds used for adjudication."""
+    path = result.get("path")
+    if selection["kind"] != "creepage":
+        return path
+    if path and (path.get("continuous_surface") or any(path.get(key) for key in (
+            "path_xy_mm", "xy_path_mm", "top_xy_path_mm", "bottom_xy_path_mm"))):
+        return path
+
+    scope = scopes.get(selection.get("scope"), {})
+    layer = selection.get("layer", "same-face")
+    faces = [layer] if layer in {"top", "bottom"} else ["top", "bottom"]
+    extras = scope.get("path_witnesses") or {}
+    candidates = []
+    if layer != "cross-face":
+        same_face = extras.get("same_face") or {}
+        candidates.extend(same_face.get(face) for face in faces)
+    if layer in {"cross-face", "all-surfaces"}:
+        cross_face = extras.get("cross_face") or {}
+        for direction in ("top_to_bottom", "bottom_to_top"):
+            witnesses = cross_face.get(direction) or {}
+            candidates.extend(witnesses.get("portals") or [])
+            candidates.append((witnesses.get("automatic_boundary_search") or {}).get("best"))
+    available = [item for item in candidates if item and item.get("status") == "candidate"
+                 and item.get("upper_bound_mm") is not None]
+    if available:
+        best = min(available, key=lambda item: item["upper_bound_mm"])
+        return {**best, "supplemental": True}
+    if path or layer == "cross-face":
+        return path
+
+    # A planar pair can locate an unresolved creepage row even if the air gap crosses a void.
+    gaps = [(scope.get("layers", {}).get(face) or {}).get("planar_clearance") for face in faces]
+    gaps = [gap for gap in gaps if gap and gap.get("a") and gap.get("b") and gap.get("mm") is not None]
+    if gaps:
+        return {**min(gaps, key=lambda gap: gap["mm"]), "location_only": True}
     return None
 
 
@@ -234,10 +293,14 @@ def bind_plan(plan, geometry, rules, *, native_geometry=None, route_evidence=Non
             row["nativeMeasured"] = display_bounds(native_result)
             row["confirmedSlotMeasured"] = display_bounds(result)
             row["slotEvidence"] = route_evidence.strip()
-        if witnesses is not None and selection["kind"] in {"creepage", "clearance"} and result.get("path"):
-            witnesses[row["id"]] = (selection["kind"], result["path"])
+        if witnesses is not None:
+            witness = figure_witness(selection, result, scopes)
+            if witness:
+                witnesses[row["id"]] = (selection["kind"], witness)
         if points:
-            row["location"] = "\n".join(filter(None, [row.get("location"), points]))
+            location = row.get("location") or ""
+            if points not in location:
+                row["location"] = "\n".join(filter(None, [location, points]))
         else:
             row.setdefault("location", "当前范围未获得可定位的最短端点")
         bounds = result.get("lower_mm"), result.get("upper_mm")
@@ -246,7 +309,9 @@ def bind_plan(plan, geometry, rules, *, native_geometry=None, route_evidence=Non
             row["measurement_mm"] = upper
         else:
             row["lower_bound_mm"], row["upper_bound_mm"] = bounds
-        row["evidence"] = (" " if outer_only else "").join(filter(None, [existing_evidence, method]))
+        row["evidence"] = (existing_evidence or "").strip()
+        if method not in row["evidence"]:
+            row["evidence"] = " ".join(filter(None, [row["evidence"], method]))
     return plan
 
 
@@ -260,7 +325,7 @@ def main():
     parser.add_argument("--native-geometry", help="以同一 PCB 和范围生成的原生切口对照 JSON")
     parser.add_argument("--route-evidence", help="同版制造资料的文件、版次及确认开槽的具体位置")
     parser.add_argument("--figure-pcb", type=Path, help="生成局部证据图使用的同版 PcbDoc")
-    parser.add_argument("--figure-dir", type=Path, help="保存高风险局部 PNG 的新目录")
+    parser.add_argument("--figure-dir", type=Path, help="保存 NG 和黄色 OK 局部 PNG 的新目录")
     args = parser.parse_args()
     output = Path(args.output).resolve()
     inputs = (args.geometry, args.plan, args.base_review, args.rules, args.native_geometry, args.figure_pcb)
@@ -282,7 +347,7 @@ def main():
         from pcb_evidence_image import build_figures
         figures = build_figures(args.figure_pcb, geometry, result['pcbSafety']['rows'], witnesses, args.figure_dir)
         if figures:
-            result['pcbSafety']['figures'] = figures
+            result['pcbSafety'].setdefault('figures', []).extend(figures)
     if args.base_review:
         original = read_json(args.base_review)
         if original["project"] != result["project"]:

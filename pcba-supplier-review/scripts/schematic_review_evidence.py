@@ -6,6 +6,14 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
+
+# The portable Windows Python used by this workflow may omit the script's
+# directory from sys.path when launched using its python._pth file.
+if __name__ == "__main__" and str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from schematic_subcircuits import subcircuit_checks
 
 
 def position(fields):
@@ -332,7 +340,8 @@ def sheet_evidence(document):
     }
     return {"source": document["source"], "components": components, "branches": branches,
             "nets": list(nets.values()), "summary": summary, **circuits, "unsettled_pins": unsettled,
-            "no_erc_pins": no_erc_pins, "unmodeled_wires": skipped, "ambiguous_labels": ambiguous_labels}
+            "no_erc_pins": no_erc_pins, "unmodeled_wires": skipped, "ambiguous_labels": ambiguous_labels,
+            "subcircuit_checks": subcircuit_checks(document, components, nets)}
 
 
 def calculate(entry):

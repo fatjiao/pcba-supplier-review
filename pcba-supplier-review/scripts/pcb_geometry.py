@@ -1,12 +1,14 @@
 """Measure Altium PCB outer copper and supported board-surface distances."""
 
 from argparse import ArgumentParser
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from hashlib import sha256
+from heapq import heappop, heappush
 import json
 import math
 from pathlib import Path
+import re
 from statistics import median
 import struct
 
@@ -30,6 +32,9 @@ MECHANICAL_ONE = 57
 GEOMETRY_TOLERANCE_MM = 0.000001
 ALIGNMENT_TOLERANCE_MM = 0.01
 SAMPLE_STEP_MM = 0.01
+VENT_MAX_DIAMETER_MM = 1.5
+MOUNT_HOLE_DIAMETER_MM = (2.7, 6.6)
+OPENING_HOLE_RATIO = 1.2
 
 
 def named_records(ole, name):
@@ -84,6 +89,23 @@ class Opening:
     offset: int
     ref: str | None = None
     pad: str | None = None
+    pad_outer_diameter: float | None = None
+
+
+@dataclass(frozen=True)
+class ComponentProjection:
+    ref: str
+    polygon: object
+    stream: str
+    index: int | None = None
+    offset: int | None = None
+
+
+@dataclass(frozen=True)
+class FloatingConductor:
+    id: str
+    polygon: object
+    evidence: str
 
 
 def point_coordinates(point):
@@ -179,7 +201,27 @@ def verify_stack(ole, outer_clearance_only=False):
     return copper_stack or ["Top Layer", "Bottom Layer"]
 
 
-def read_native(path, *, outer_clearance_only=False):
+def body_projections(ole, components):
+    """Use native component body region outlines when the optional stream is readable."""
+    stream = "ComponentBodies6"
+    if not ole.exists(f"{stream}/Data") or not ole.exists(f"{stream}/Header"):
+        return []
+    result = []
+    try:
+        for index, offset, (data,) in records(ole, stream, 12):
+            owner = integer(data, 7, "H")
+            ref = components[owner].get("SOURCEDESIGNATOR") if owner < len(components) else None
+            if not vent_component(ref):
+                continue
+            _, polygon = region_polygon(data)
+            if polygon is not None and polygon.is_valid and not polygon.is_empty and math.isfinite(polygon.area):
+                result.append(ComponentProjection(ref, polygon, stream, index, offset))
+    except (ValueError, IndexError, struct.error, shapely.GEOSException):
+        return []
+    return result
+
+
+def read_native(path, *, outer_clearance_only=False, component_projections=None):
     copper, cutouts, holes, mechanical = [], [], [], []
     plated_slots = 0
     with olefile.OleFileIO(str(path)) as ole:
@@ -235,7 +277,7 @@ def read_native(path, *, outer_clearance_only=False):
                 owner = integer(data, 7, "H")
                 ref = components[owner].get("SOURCEDESIGNATOR") if owner < len(components) else None
                 holes.append(Opening(f"npth-{index}", center.buffer(diameter / 2, quad_segs=64),
-                                     "Pads6", index, offset, ref, pad))
+                                     "Pads6", index, offset, ref, pad, max(min(tx, ty), min(bx, by))))
                 continue
             for side, width, height, code, alternate_at, corner_at in (
                 (1, tx, ty, 49, 532, 564), (32, bx, by, 51, 563, 595),
@@ -309,6 +351,8 @@ def read_native(path, *, outer_clearance_only=False):
             if not outlines:
                 raise ValueError("No supported BoardRegions outline in the PCB document")
             outline = shapely.union_all(outlines)
+            if component_projections is not None:
+                component_projections.extend(body_projections(ole, components))
     if not copper:
         raise ValueError("No supported outer-layer copper primitives in the PCB document")
     return copper, outline, cutouts + holes, mechanical, plated_slots, stack
@@ -671,7 +715,212 @@ def reconcile_openings(native, routes, route_options):
     return [opening for opening in native if opening.id not in conflicts] + routes, conflicts
 
 
-def scope_path_witnesses(config, first, second, layers, copper, nominal, outline, openings, radius, thickness):
+def outline_polygon(value, label):
+    if (not isinstance(value, list) or len(value) < 3
+            or any(not isinstance(xy, list) or len(xy) != 2
+                   or any(type(v) not in (int, float) or not math.isfinite(v) for v in xy) for xy in value)):
+        raise ValueError(f"{label} needs at least three finite [x, y] pairs in native millimeters")
+    polygon = Polygon(value)
+    if not polygon.is_valid or polygon.area <= 0:
+        raise ValueError(f"{label} must form a valid polygon with positive area")
+    return polygon
+
+
+def evaluate_floating_bridge(first, second, conductors, min_segment_mm=1.0):
+    """Compare the direct planar gap with paths through confirmed floating conductors."""
+    threshold = positive_number(min_segment_mm, "min_segment_mm")
+    conductors = list(conductors)
+    names = ["a", "b"]
+    shapes = [first, second]
+    evidence_by_id = {}
+    for item in conductors:
+        if (not isinstance(item.id, str) or not item.id.strip() or item.id in names
+                or not isinstance(item.evidence, str) or not item.evidence.strip()):
+            raise ValueError("Floating conductors need unique nonempty ids and confirmation evidence")
+        names.append(item.id)
+        shapes.append(item.polygon)
+        evidence_by_id[item.id] = item.evidence
+    if any(shape is None or shape.is_empty or not shape.is_valid for shape in shapes):
+        raise ValueError("Floating bridge requires valid nonempty conductor geometry")
+
+    direct = float(first.distance(second))
+    best = {0: (0.0, 0)}
+    previous = {}
+    queue = [(0.0, 0, 0)]
+    while queue:
+        length, steps, index = heappop(queue)
+        if best[index] != (length, steps):
+            continue
+        if index == 1:
+            break
+        for target in range(1, len(shapes)):
+            if target == index:
+                continue
+            gap = direct if index == 0 and target == 1 else float(shapes[index].distance(shapes[target]))
+            # The direct endpoint gap remains the reference. Apply the configured
+            # deduction only to segments in a chain involving floating metal.
+            effective = 0.0 if (index != 0 or target != 1) and gap < threshold else gap
+            score = length + effective, steps + 1
+            if target not in best or score < best[target]:
+                best[target] = score
+                previous[target] = index, gap, effective
+                heappush(queue, (*score, target))
+
+    chain, segments = [], []
+    cursor = 1
+    while cursor != 0:
+        origin, gap, effective = previous[cursor]
+        start, end = nearest_points(shapes[origin], shapes[cursor])
+        segments.append({"from": names[origin], "to": names[cursor], "gap_mm": gap, "effective_mm": effective,
+                         "a_xy_mm": point_coordinates(start), "b_xy_mm": point_coordinates(end)})
+        if origin != 0:
+            chain.append(names[origin])
+        cursor = origin
+    chain.reverse()
+    effective = best[1][0]
+    return {"direct_mm": direct, "effective_mm": effective, "reduction_mm": direct - effective,
+            "bridged_via": chain, "min_segment_mm": threshold, "segments": list(reversed(segments)),
+            "conductor_evidence": {key: evidence_by_id[key] for key in chain},
+            "distance_model": "same_face_planar_gap"}
+
+
+def scope_floating_bridge(config, copper, first, second):
+    if not isinstance(config, dict) or set(config) - {"conductors", "min_segment_mm"}:
+        raise ValueError("floating_bridge needs confirmed conductors and an optional min_segment_mm")
+    threshold = positive_number(config.get("min_segment_mm", 1.0), "min_segment_mm")
+    conductors = config.get("conductors")
+    if not isinstance(conductors, list) or not conductors:
+        raise ValueError("floating_bridge.conductors must be a nonempty list")
+    by_layer = {layer: [] for layer in OUTER.values()}
+    names = {"a", "b"}
+    assignments = set()
+    for entry in conductors:
+        if not isinstance(entry, dict):
+            raise ValueError("Each floating conductor must be an object")
+        name, evidence_text = entry.get("id"), entry.get("evidence")
+        if (not isinstance(name, str) or not name.strip() or name in names
+                or not isinstance(evidence_text, str) or not evidence_text.strip()):
+            raise ValueError("Floating conductors need unique nonempty ids and confirmation evidence")
+        names.add(name)
+        if set(entry) == {"id", "evidence", "selector"}:
+            selected = select(copper, entry["selector"])
+            for layer, items in selected.items():
+                if not items:
+                    continue
+                identities = {id(item) for item in items}
+                if any(item.net is not None for item in items) or identities & assignments:
+                    raise ValueError(f"Floating conductor {name} must select only unassigned no-net copper")
+                assignments.update(identities)
+                polygon = shapely.union_all([item.polygon for item in items])
+                by_layer[layer].append(FloatingConductor(name, polygon, evidence_text))
+        elif set(entry) == {"id", "evidence", "layer", "outline_xy_mm"} and entry["layer"] in by_layer:
+            polygon = outline_polygon(entry["outline_xy_mm"], f"Floating conductor {name}")
+            by_layer[entry["layer"]].append(FloatingConductor(name, polygon, evidence_text))
+        else:
+            raise ValueError(f"Floating conductor {name} needs a selector or a layer and outline_xy_mm")
+
+    result = {}
+    for layer, items in by_layer.items():
+        endpoints = {id(item) for item in first[layer] + second[layer]}
+        connected = [item.polygon for item in copper if item.layer == layer
+                     and (item.net is not None or id(item) in endpoints)]
+        tree = STRtree(connected)
+        omitted = [item.polygon for item in copper if item.layer == layer and item.net is None
+                   and id(item) not in assignments and id(item) not in endpoints]
+        omitted_tree = STRtree(omitted)
+        for item in items:
+            if len(tree.query(item.polygon, predicate="intersects")):
+                raise ValueError(f"Floating conductor {item.id} touches named or endpoint copper on {layer}")
+            if len(omitted_tree.query(item.polygon, predicate="intersects")):
+                raise ValueError(f"Floating conductor {item.id} touches unselected copper on {layer}; include the connected copper")
+        if first[layer] and second[layer]:
+            start = shapely.union_all([item.polygon for item in first[layer]])
+            end = shapely.union_all([item.polygon for item in second[layer]])
+            result[layer] = evaluate_floating_bridge(start, end, items, threshold)
+        else:
+            result[layer] = None
+    return result
+
+
+def vent_component(ref):
+    return bool(ref and re.fullmatch(r"(?:EC|C|RY)\d+[A-Z]*", ref, re.IGNORECASE))
+
+
+def pad_projections(copper, projections):
+    native_refs = {item.ref for item in projections}
+    by_ref = defaultdict(dict)
+    for item in copper:
+        if item.stream == "Pads6" and vent_component(item.ref) and item.ref not in native_refs:
+            by_ref[item.ref][item.pad] = item.polygon
+    return [ComponentProjection(ref, shapely.union_all(list(pads.values())).envelope, "pad_bounding_box")
+            for ref, pads in by_ref.items() if len(pads) >= 2]
+
+
+def outline_corners(outline):
+    corners = []
+    for polygon in polygon_parts(outline):
+        points = list(polygon.exterior.coords[:-1])
+        for index, point in enumerate(points):
+            before, after = points[index - 1], points[(index + 1) % len(points)]
+            ax, ay = before[0] - point[0], before[1] - point[1]
+            bx, by = after[0] - point[0], after[1] - point[1]
+            lengths = math.hypot(ax, ay) * math.hypot(bx, by)
+            if lengths > 0 and (ax * bx + ay * by) / lengths >= -math.sqrt(3) / 2:
+                corners.append(Point(point))
+    return corners
+
+
+def classify_openings(openings, outline, copper=(), *, component_projections=(), isolation_bands=()):
+    """Classify likely opening purposes from the native geometry and declared isolation bands."""
+    projections = [item for item in component_projections if vent_component(item.ref)]
+    projections.extend(pad_projections(copper, projections))
+    corners = outline_corners(outline)
+    output = []
+    for opening in openings:
+        polygon = opening.polygon
+        if polygon.is_empty or polygon.area <= 0 or polygon.intersection(outline).area <= 0:
+            output.append({"id": opening.id, "classification": "unclassified_opening",
+                           "classification_basis": "no_area_on_board", "safety_slot_candidate": False})
+            continue
+        rectangle = list(polygon.minimum_rotated_rectangle.exterior.coords)
+        width, length = sorted(math.dist(rectangle[a], rectangle[a + 1]) for a in range(2))
+        compactness = 4 * math.pi * polygon.area / polygon.length ** 2
+        circular = length / width <= OPENING_HOLE_RATIO and compactness >= 0.85
+        center = polygon.centroid
+        mount_ref = bool(opening.ref and re.fullmatch(r"(?:MH|MNT|H)\d+[A-Z]*", opening.ref, re.IGNORECASE))
+        owner = None
+        if circular and not mount_ref and length <= VENT_MAX_DIAMETER_MM:
+            owners = [item for item in projections if item.polygon.covers(polygon)]
+            if owners:
+                owner = min(owners, key=lambda item: (item.ref != opening.ref, item.polygon.area))
+        has_annulus = opening.pad_outer_diameter is not None and opening.pad_outer_diameter > length + 0.2
+        mount_diameter = MOUNT_HOLE_DIAMETER_MM[0] <= length <= MOUNT_HOLE_DIAMETER_MM[1]
+        near_corner = any(center.distance(corner) <= 2.5 * length for corner in corners)
+        if owner:
+            category, basis = "component_vent_hole", "small_round_opening_under_component_projection"
+        elif circular and (mount_ref or mount_diameter or (has_annulus and length >= 1.8)
+                           or (near_corner and length >= 1.8)):
+            category = "mounting_hole"
+            basis = ("mounting_designator" if mount_ref else "mounting_diameter" if mount_diameter else
+                     "annular_pad" if has_annulus else "near_outline_corner")
+        elif not circular and (length / width >= 2 or compactness < 0.52
+                               or any(band.intersection(polygon).area > GEOMETRY_TOLERANCE_MM ** 2
+                                      for band in isolation_bands)):
+            category, basis = "candidate_safety_slot", "elongated_opening_or_declared_isolation_band"
+        else:
+            category, basis = "unclassified_opening", "opening_purpose_requires_review"
+        row = {"id": opening.id, "classification": category, "classification_basis": basis,
+               "width_mm": width, "length_mm": length, "center_xy_mm": point_coordinates(center),
+               "safety_slot_candidate": category == "candidate_safety_slot"}
+        if owner:
+            row["component_projection"] = {"ref": owner.ref, "stream": owner.stream, "index": owner.index,
+                                           "offset": owner.offset, "bounds_mm": list(owner.polygon.bounds)}
+        output.append(row)
+    return output
+
+
+def scope_path_witnesses(config, first, second, layers, copper, nominal, outline, openings, radius, thickness,
+                         automatic_wall_openings=None):
     if nominal is None:
         raise ValueError("Surface paths are only supported for the two-layer surface model")
     if (not isinstance(config, dict) or set(config) - {"same_face", "cross_face"}
@@ -684,7 +933,8 @@ def scope_path_witnesses(config, first, second, layers, copper, nominal, outline
             for layer in OUTER.values()
         }
     if "cross_face" in config:
-        wall = wall_portal_candidates(config["cross_face"], nominal, outline, openings, copper, GEOMETRY_TOLERANCE_MM)
+        wall = wall_portal_candidates(config["cross_face"], nominal, outline, openings, copper, GEOMETRY_TOLERANCE_MM,
+                                      automatic_openings=automatic_wall_openings)
         if thickness is not None and wall["wall_thickness_upper_mm"] < thickness:
             raise ValueError("Cross-face wall upper thickness is below minimum_board_thickness_mm")
         witnesses["cross_face"] = {
@@ -694,7 +944,8 @@ def scope_path_witnesses(config, first, second, layers, copper, nominal, outline
     return witnesses
 
 
-def measure_scopes(copper, scopes, surface, openings, seams, thickness, *, nominal=None, outlines=None):
+def measure_scopes(copper, scopes, surface, openings, seams, thickness, *, nominal=None, outlines=None,
+                   automatic_wall_openings=None):
     measurements = []
     ids = set()
     for scope in scopes:
@@ -719,24 +970,29 @@ def measure_scopes(copper, scopes, surface, openings, seams, thickness, *, nomin
                   "layers": layers, "cross_face": cross}
         if "path_witnesses" in scope:
             result["path_witnesses"] = scope_path_witnesses(
-                scope["path_witnesses"], first, second, layers, copper, nominal, outlines, openings, radius, thickness
+                scope["path_witnesses"], first, second, layers, copper, nominal, outlines, openings, radius, thickness,
+                automatic_wall_openings
             )
+        if "floating_bridge" in scope:
+            result["floating_bridge"] = scope_floating_bridge(scope["floating_bridge"], copper, first, second)
         measurements.append(result)
     return measurements
 
 
-def review_candidates(copper, openings):
+def review_candidates(copper, openings, classifications=()):
     """Inventory CAD objects whose electrical or manufacturing role still needs proof."""
     unnetted = [
         {"stream": item.stream, "index": item.index, "offset": item.offset, "layer": item.layer,
          "ref": item.ref, "pad": item.pad, "bounds_mm": list(item.polygon.bounds)}
         for item in copper if item.net is None
     ]
+    by_id = {row["id"]: row for row in classifications}
     sources = [
         {"id": item.id, "stream": item.stream, "index": item.index, "offset": item.offset,
          "ref": item.ref, "pad": item.pad, "bounds_mm": list(item.polygon.bounds),
          "geometry_kind": ("native_cutout" if item.stream == "Regions6" else
-                           "unplated_drill" if item.stream == "Pads6" else "selected_manufacturing_route")}
+                           "unplated_drill" if item.stream == "Pads6" else "selected_manufacturing_route"),
+         **by_id.get(item.id, {})}
         for item in openings
     ]
     return {"unnetted_copper": unnetted, "openings": sources,
@@ -760,7 +1016,7 @@ def add_relative_coordinates(value, origin):
 def outer_clearance(args, options):
     if args.gm1 or options.get("mechanical_route") or "minimum_board_thickness_mm" in options:
         raise ValueError("Outer clearance measures planar copper only; omit routing and minimum board thickness")
-    if options.get("include_review_candidates") or options.get("include_relative_coordinates"):
+    if options.get("include_review_candidates") or options.get("include_relative_coordinates") or "isolation_bands" in options:
         raise ValueError("Board-opening candidates and outline coordinates require the two-layer surface model")
     scopes = options.get("scopes")
     if not isinstance(scopes, list) or not scopes:
@@ -821,7 +1077,20 @@ def run(args):
         thickness = positive_number(options["minimum_board_thickness_mm"], "minimum_board_thickness_mm")
     else:
         thickness = None
-    copper, outline, native_openings, mechanical, plated_slots, stack = read_native(args.pcb)
+    scopes = options.get("scopes", [])
+    if not isinstance(scopes, list) or any(not isinstance(scope, dict) for scope in scopes):
+        raise ValueError("scopes must contain a list of scope objects")
+    has_wall_search = any(isinstance(scope.get("path_witnesses"), dict)
+                          and "cross_face" in scope["path_witnesses"] for scope in scopes)
+    classify = options.get("include_review_candidates", False) or has_wall_search
+    isolation_polygons = options.get("isolation_bands", [])
+    if not isinstance(isolation_polygons, list):
+        raise ValueError("isolation_bands must contain a list of polygons in native millimeters")
+    isolation_bands = [outline_polygon(points, "An isolation band") for points in isolation_polygons]
+    projections = [] if classify else None
+    copper, outline, native_openings, mechanical, plated_slots, stack = read_native(
+        args.pcb, component_projections=projections
+    )
     registration = None
     if use_routing_gerber:
         plotted = gerber_routes(args.gm1, apertures, object_indices)
@@ -840,6 +1109,11 @@ def run(args):
         for item in routes
     ]
     openings, overridden_cutouts = reconcile_openings(native_openings, routes_openings, route_options)
+    opening_classes = classify_openings(openings, outline, copper, component_projections=projections,
+                                        isolation_bands=isolation_bands) if classify else []
+    excluded_walls = {row["id"] for row in opening_classes
+                      if row["classification"] in {"component_vent_hole", "mounting_hole"}}
+    automatic_wall_openings = [opening for opening in openings if opening.id not in excluded_walls]
     nominal_board = outline.difference(shapely.union_all([item.polygon for item in openings]))
     board = nominal_board.buffer(GEOMETRY_TOLERANCE_MM)
     by_layer = {layer: [item for item in copper if item.layer == layer] for layer in OUTER.values()}
@@ -851,8 +1125,9 @@ def run(args):
     }
     details, groups = route_report(routes, native_openings, by_layer, outline)
     seams = build_seams(board, routes, [item for item in native_openings if item.id not in overridden_cutouts])
-    measurements = measure_scopes(copper, options.get("scopes", []), board, openings, seams, thickness,
-                                  nominal=nominal_board, outlines=outlines)
+    measurements = measure_scopes(copper, scopes, board, openings, seams, thickness,
+                                  nominal=nominal_board, outlines=outlines,
+                                  automatic_wall_openings=automatic_wall_openings)
     origin = outline.bounds[:2]
     result = {
         "schema_version": 1,
@@ -886,13 +1161,16 @@ def run(args):
                    "Opposite-face results are projected board-surface lower bounds, not measured 3D paths."],
     }
     if options.get("include_review_candidates"):
-        result["review_candidates"] = review_candidates(copper, openings)
+        result["review_candidates"] = review_candidates(copper, openings, opening_classes)
     if options.get("include_relative_coordinates"):
         for field in ("board_edge", "board_edge_tracks", "measurements"):
             add_relative_coordinates(result[field], origin)
     if any("path_witnesses" in row for row in measurements):
-        result["limits"].append("Surface path witnesses are bounded geometric candidates. They do not establish "
-                                "the shortest path or alter the existing clearance and creepage results.")
+        result["limits"].append("Surface path witnesses use the nominal polygon model. Exact point routes and "
+                                "copper-pair bounds apply to the reported scope only.")
+    if any("floating_bridge" in row for row in measurements):
+        result["limits"].append("Floating bridge results use planar gaps on each modeled face and the configured "
+                                "minimum segment. Verify assembly disposition, surface routing and the applicable rule.")
     args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 

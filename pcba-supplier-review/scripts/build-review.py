@@ -18,10 +18,13 @@ from xml.etree import ElementTree
 from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, OneCellAnchor
+from openpyxl.drawing.xdr import XDRPositiveSize2D
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter, quote_sheetname
 from openpyxl.utils.indexed_list import IndexedList
+from openpyxl.utils.units import EMU_to_pixels, pixels_to_EMU, pixels_to_points
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
@@ -54,6 +57,16 @@ PRIORITIES = ("P0", "P1", "P2", "Info")
 SYSTEM_SHEET = "整机协同排查"
 MATERIALS_SHEET = "待补充资料清单"
 DASHBOARD_SHEET = "工程师整改总览"
+PCB_SHEET = "PCB爬电距离检查"
+PCB_POSITION_COLUMN = 4
+PCB_IMAGE_MAX_WIDTH, PCB_IMAGE_MAX_HEIGHT = 276, 142
+PCB_IMAGE_LEFT, PCB_IMAGE_TOP, PCB_IMAGE_ROW_HEIGHT = 4, 24, 130
+PCB_TRACE_PREFIX = re.compile(r"(?:^|(?<=。))[ \t]*(?:原位点与记录|原定位与端点|局部图依据)[ \t]*[：:]?[ \t]*")
+PCB_NATIVE_RECORD = re.compile(r"\b[A-Za-z][A-Za-z0-9_]*\s+#\d+\b")
+PCB_RECORD_POSITION = re.compile(
+    rf"({PCB_NATIVE_RECORD.pattern})(?:\s+@\d+\b)?(?:\s*\([-+\d.eE]+,\s*[-+\d.eE]+\)\s*mm\b)?"
+)
+PCB_NOMINAL_METHOD = re.compile(r"PCB 名义几何，(?:板面爬电|同层铜边电气间隙)，范围 [^。\n]+。")
 RISK_CODES = {"P0": RED, "P1": WARN, "P2": PALE, "Info": GRAY, "未分级": GRAY}
 SYSTEM_STATUSES = {"待排查": WARN, "已确认": GREEN, "不适用": GRAY}
 SYSTEM_ID_PATTERN = r"SYS-[0-9]{2,}"
@@ -387,31 +400,30 @@ class Report:
         self.problems.append((record.get("priority"), sheet.title, row, key,
                               description, result, record.get("action") or record.get("note")))
 
-    def figures(self, sheet, start, figures, label):
-        if not figures:
-            return
+    def load_figure(self, figure, label):
         from openpyxl.drawing.image import Image
 
-        for figure in figures:
+        name = figure.get("file") or figure.get("path")
+        require_text(name, f"{label} file")
+        file = self.source_dir / name
+        require(file.suffix.lower() in (".png", ".jpg", ".jpeg"), f"{label}须为 PNG 或 JPEG。")
+        image = Image(str(file))
+        dimensions = (figure.get("widthPx"), figure.get("heightPx"))
+        if any(value is not None for value in dimensions):
+            require((image.width, image.height) == dimensions, f"{label}声明尺寸与图档不符。")
+        return image
+
+    def figures(self, sheet, start, figures, label):
+        for figure in figures or ():
             require(isinstance(figure, dict), f"{label}信息不是对象。")
-            figure = {
-                "file": figure.get("file") or figure.get("path"),
-                "caption": figure.get("caption") or figure.get("title"),
-                "evidence": figure.get("evidence") or figure.get("source"),
-                "widthPx": figure.get("widthPx"), "heightPx": figure.get("heightPx"),
-                "rowId": figure.get("rowId"),
-            }
-            for key in ("file", "caption", "evidence"):
-                require_text(figure.get(key), f"{label} {key}")
-            file = self.source_dir / figure["file"]
-            require(file.suffix.lower() in (".png", ".jpg", ".jpeg"), f"{label}须为 PNG 或 JPEG。")
-            image = Image(file)
-            if any(figure[key] is not None for key in ("widthPx", "heightPx")):
-                require((image.width, image.height) == (figure["widthPx"], figure["heightPx"]),
-                        f"{label}声明尺寸与图档不符。")
+            caption = figure.get("caption") or figure.get("title")
+            evidence = figure.get("evidence") or figure.get("source")
+            require_text(caption, f"{label} caption")
+            require_text(evidence, f"{label} evidence")
+            image = self.load_figure(figure, label)
             scale = min(1, 1200 / image.width, 850 / image.height)
             image.width, image.height = round(image.width * scale), round(image.height * scale)
-            caption = "　".join(filter(None, (figure["rowId"], figure["caption"], figure["evidence"])))
+            caption = "　".join(filter(None, (figure.get("rowId"), caption, evidence)))
             band(sheet, start, f"{label}  {caption}", bold=True)
             sheet.add_image(image, f"A{start + 1}")
             start += math.ceil(image.height / 20) + 3
@@ -589,7 +601,7 @@ def test_point_note(row, *, infer=True):
     return None
 
 
-def fold_optional(row, system_ids=()):
+def is_optional_selection(row, system_ids=()):
     if system_ids or row["decision"] != "不适用" or row.get("priority") in ("P0", "P1"):
         return False
     if is_test_point(row):
@@ -627,58 +639,29 @@ def schematic_sheet(report, data, system_rows=()):
         for ref in check["relatedRefs"]:
             system_refs[ref].append(check["id"])
     details = [row for group in modules.values() for row in sorted(group,
-               key=lambda row: (natural_key(row.get("circuit")), fold_optional(row, system_refs.get(row["ref"])),
+               key=lambda row: (natural_key(row.get("circuit")), is_optional_selection(row, system_refs.get(row["ref"])),
                                 natural_key(row["ref"])))]
+    detail_header = 6
+    first, last = detail_header + 1, detail_header + len(details)
+    summary_row = max(first, last) + 2
+    first_module = summary_row + 2
+    last_module = first_module + len(modules) - 1
     counts = Counter(row["decision"] for row in details)
-    hint = "。按行号旁的 + 展开折叠组。浅黄色列供工程师填写。"
+    hint = "。浅黄色列供工程师填写。"
     summary = (f"{len(modules)} 个功能模块 · {len(details)} 个位号 · "
                f"不合适 {counts['不合适']} · 待确认 {counts['待确认']}{hint}")
-    band(sheet, 5, summary, bold=True)
+    band(sheet, 5, summary, bold=True, right_cols_reserved=8)
     if modules:
-        last_module = 6 + len(modules)
-        report.formula(sheet, "A5", (f'=COUNTA(A7:A{last_module})&" 个功能模块 · "&SUM(B7:B{last_module})'
-                                    f'&" 个位号 · 不合适 "&SUM(C7:C{last_module})'
-                                    f'&" · 待确认 "&SUM(D7:D{last_module})&"{hint}"'), summary)
-    heading(sheet, 6, ("功能模块", "位号总数", "不合适", "待确认", "模块位置与选型关注点"))
-    sheet.merge_cells("E6:L6")
-    sheet.row_dimensions[6].height = 34
-    detail_header = 10 + len(modules)
-    first, last = detail_header + 1, detail_header + len(details)
-    module_range = "$A$" + str(first) + ":$A$" + str(last)
-    code_range = "$H$" + str(first) + ":$H$" + str(last)
-    for index, (name, rows) in enumerate(modules.items(), 7):
-        notes = (data.get("moduleNotes") or {}).get(name)
-        entry(sheet, index, (name, None, None, None, None), first=7, centered=(2, 3, 4), vertical="center")
-        note_cell = sheet[f"E{index}"]
-        text_cell(note_cell, notes)
-        sheet.merge_cells(f"E{index}:L{index}")
-        note_width = sum(sheet.column_dimensions[col].width for col in "EFGHIJKL")
-        dimension = sheet.row_dimensions[index]
-        dimension.height = row_height(wrapped_lines(notes, note_width), dimension.height)
-        counts = Counter(row["decision"] for row in rows)
-        exact = f"EXACT({module_range},$A{index})"
-        report.formula(sheet, f"B{index}", f"=SUMPRODUCT(--{exact})", len(rows))
-        metric(report.formula(sheet, f"C{index}", f'=SUMPRODUCT(--{exact},--({code_range}="不合适"))',
-                              counts["不合适"]), RED)
-        metric(report.formula(sheet, f"D{index}", f'=SUMPRODUCT(--{exact},--({code_range}="待确认"))',
-                              counts["待确认"]), WARN)
-
-    group_modules = len(modules) > 3
-    if group_modules:
-        # Keep individual dimensions so expanded rows retain their calculated heights.
-        for index in range(7, 7 + len(modules)):
-            sheet.row_dimensions[index].hidden = True
-            sheet.row_dimensions[index].outlineLevel = 1
-        sheet.row_dimensions[6].collapsed = True
-
-    for index in range(7 + len(modules), detail_header - 1):
-        sheet.row_dimensions[index].height = 8
+        report.formula(sheet, "A5", (f'=COUNTA(A{first_module}:A{last_module})&" 个功能模块 · "'
+                                    f'&SUM(B{first_module}:B{last_module})&" 个位号 · 不合适 "'
+                                    f'&SUM(C{first_module}:C{last_module})&" · 待确认 "'
+                                    f'&SUM(D{first_module}:D{last_module})&"{hint}"'), summary)
+    down = link(report, sheet, "E5", sheet.title, f"A{summary_row}", label="↓ 模块汇总")
+    down.alignment = Alignment(horizontal="left", vertical="center", indent=1)
 
     labels = ("功能模块", "位号", "计算／复核状态", "原理图器件参数", "原理图封装", "器件用途",
               "计算条件与算式", "AI选型结论", "原因／备注", "原图定位／依据", "工程师审核结论", "功能子电路")
-    band(sheet, detail_header - 1, "逐器件选型评审", bold=True)
     table(sheet, detail_header, len(details), "SchematicSelection", labels)
-    folded = set()
     test_points = []
     for index, row in enumerate(details, first):
         system_ids = system_refs.get(row["ref"])
@@ -697,8 +680,6 @@ def schematic_sheet(report, data, system_rows=()):
         report.detail(sheet, index, 2, row["ref"], 11)
         if row["decision"] in ("待确认", "不合适"):
             report.problem(sheet, index, row["ref"], row["module"], row["decision"], row)
-        if fold_optional(row, system_ids):
-            folded.add(index)
         exposure = test_point_note(row, infer=not system_ids)
         if exposure:
             test_points.append((index, row, exposure))
@@ -706,17 +687,35 @@ def schematic_sheet(report, data, system_rows=()):
         color_codes(sheet, "H", first, last, SELECTION)
     else:
         band(sheet, first, "本次没有可列的原理图位号。读取状态和补件见上方来源记录。")
-    sheet.sheet_properties.outlinePr.summaryBelow = False
-    if folded or group_modules:
-        sheet.sheet_format.outlineLevelRow = 1
-    # Consecutive qualifying rows share an outline group while their detail and table keys stay intact.
-    for start in folded:
-        if start - 1 not in folded:
-            sheet.row_dimensions[start - 1].collapsed = True
-        sheet.row_dimensions[start].hidden = True
-        sheet.row_dimensions[start].outlineLevel = 1
 
-    end = max(first, last) + 2
+    sheet.row_dimensions[summary_row - 1].height = 8
+    band(sheet, summary_row, "功能模块汇总", bold=True, right_cols_reserved=8)
+    up = link(report, sheet, f"E{summary_row}", sheet.title, "C7", label="↑ 返回顶部")
+    up.alignment = copy(down.alignment)
+    summary_header = summary_row + 1
+    heading(sheet, summary_header, ("功能模块", "位号总数", "不合适", "待确认", "模块位置与选型关注点"))
+    sheet.merge_cells(f"E{summary_header}:L{summary_header}")
+    sheet.row_dimensions[summary_header].height = 34
+    module_range = f"$A${first}:$A${last}"
+    code_range = f"$H${first}:$H${last}"
+    note_width = sum(sheet.column_dimensions[col].width for col in "EFGHIJKL")
+    for index, (name, rows) in enumerate(modules.items(), first_module):
+        notes = (data.get("moduleNotes") or {}).get(name)
+        entry(sheet, index, (name, None, None, None, None), first=first_module,
+              centered=(2, 3, 4), vertical="center")
+        text_cell(sheet[f"E{index}"], notes)
+        sheet.merge_cells(f"E{index}:L{index}")
+        dimension = sheet.row_dimensions[index]
+        dimension.height = row_height(wrapped_lines(notes, note_width), dimension.height)
+        counts = Counter(row["decision"] for row in rows)
+        exact = f"EXACT({module_range},$A{index})"
+        report.formula(sheet, f"B{index}", f"=SUMPRODUCT(--{exact})", len(rows))
+        metric(report.formula(sheet, f"C{index}", f'=SUMPRODUCT(--{exact},--({code_range}="不合适"))',
+                              counts["不合适"]), RED)
+        metric(report.formula(sheet, f"D{index}", f'=SUMPRODUCT(--{exact},--({code_range}="待确认"))',
+                              counts["待确认"]), WARN)
+
+    end = last_module + 2
     if test_points:
         band(sheet, end, "高压／带电测试点回查（按审核明细已有依据列示）", bold=True)
         heading(sheet, end + 1, ("位号", "明细链接", "功能模块／支路", "待核实事项", "图面依据"))
@@ -745,7 +744,7 @@ def schematic_sheet(report, data, system_rows=()):
         if findings:
             color_codes(sheet, "B", end + 2, end + 1 + len(findings), RISK_CODES)
             color_codes(sheet, "E", end + 2, end + 1 + len(findings), CHECK_CODES)
-    sheet.freeze_panes = f"C{detail_header + 1}"
+    sheet.freeze_panes = "C7"
 
 
 def checklist_sheet(report, data):
@@ -851,10 +850,105 @@ def comparison_sheet(report, data, inventory):
     sheet.freeze_panes = "B9"
 
 
+def pcb_figures(rows, figures):
+    eligible = {row["id"]: row for row in rows if row["status"] == "NG" or row["amber"]}
+    inline, appendix = {}, []
+    for row in rows:
+        figure = row.get("inlineImage")
+        if figure is None:
+            continue
+        row_id = row["id"]
+        if isinstance(figure, str):
+            figure = {"path": figure}
+        require(isinstance(figure, dict), f"{row_id} 的 inlineImage 须为路径或图片对象。")
+        if row_id not in eligible or appendix_figure(figure):
+            appendix.append({"title": "PCB 局部证据", "source": row["location"], **figure, "rowId": row_id})
+        else:
+            inline[row_id] = figure.copy()
+    for figure in figures or ():
+        require(isinstance(figure, dict), "量测局部图信息不是对象。")
+        row_id = figure.get("rowId")
+        row = eligible.get(row_id) if isinstance(row_id, str) else None
+        if row is None or appendix_figure(figure):
+            appendix.append(figure)
+            continue
+        selected = inline.get(row_id)
+        if selected is None:
+            inline[row_id] = figure.copy()
+        elif selected and (selected.get("file") or selected.get("path")) == (figure.get("file") or figure.get("path")):
+            inline[row_id] = {**figure, **selected}
+        else:
+            appendix.append(figure)
+    for row_id, figure in inline.items():
+        row = eligible[row_id]
+        label = figure.get("inlineLabel") or row.get("inlineLabel")
+        if not label:
+            label = row["location"].splitlines()[0].strip()
+            if not label or display_width(label) > 43:
+                label = f"{row_id} · 局部定位"
+        require_text(label, f"{row_id} 局部定位标签")
+        figure["inlineLabel"] = " ".join(label.split())
+    return inline, appendix
+
+
+def appendix_figure(figure):
+    return figure.get("appendix") is True or figure.get("placement") == "appendix"
+
+
+def add_pcb_inline_figure(report, sheet, index, figure):
+    cell = sheet.cell(index, PCB_POSITION_COLUMN)
+    cell.alignment = Alignment(horizontal="left", vertical="top", shrink_to_fit=True)
+    image = report.load_figure(figure, f"{cell.coordinate} 量测局部图")
+    scale = min(1, PCB_IMAGE_MAX_WIDTH / image.width, PCB_IMAGE_MAX_HEIGHT / image.height)
+    width, height = max(1, round(image.width * scale)), max(1, round(image.height * scale))
+    marker = AnchorMarker(col=cell.column - 1, row=index - 1,
+                          colOff=pixels_to_EMU(PCB_IMAGE_LEFT), rowOff=pixels_to_EMU(PCB_IMAGE_TOP))
+    image.anchor = OneCellAnchor(_from=marker,
+                                 ext=XDRPositiveSize2D(cx=pixels_to_EMU(width), cy=pixels_to_EMU(height)))
+    sheet.add_image(image)
+
+
+def pcb_inline_note(row, figure, sources):
+    source = figure.get("evidence") or figure.get("source")
+    if source:
+        require_text(source, f"{row['id']} 量测局部图依据")
+    notes, legacy_traces = [], []
+    for line in row["note"].splitlines():
+        note, *traces = PCB_TRACE_PREFIX.split(line.strip())
+        if note:
+            notes.append(note)
+        legacy_traces.extend(traces)
+    if legacy_traces:
+        repeated_lines = set(row["location"].splitlines()) | set((source or "").splitlines())
+        notes = [line for line in notes if line not in repeated_lines]
+    note = " ".join(dict.fromkeys(notes))
+    trace = " ".join((source or row["location"]).split())
+    file, separator, detail = trace.partition(" / ")
+    if separator and any(entry == file or entry.startswith(f"{file} SHA-256 ") for entry in sources):
+        trace = detail
+    if row.get("slotEvidence"):
+        trace = trace.removesuffix(f" / 开槽依据 {row['slotEvidence']}")
+    if PCB_NATIVE_RECORD.search(trace):
+        # The position heading supplies coordinates. The stream and index locate the native record.
+        trace = PCB_RECORD_POSITION.sub(r"\1", trace)
+        note = " ".join(PCB_NOMINAL_METHOD.sub("", note).split())
+    present = set(PCB_NATIVE_RECORD.findall(trace))
+    missing = dict.fromkeys(
+        record for text in (row["location"], *legacy_traces)
+        for record in PCB_NATIVE_RECORD.findall(" ".join(text.split())) if record not in present
+    )
+    if missing:
+        trace += f" / 原始记录 {'、'.join(missing)}"
+    return "\n".join(filter(None, (note, f"溯源：{trace}")))
+
+
 def pcb_sheet(report, data, rows):
     pcb = data["pcbSafety"]
-    sheet = report.sheet("PCB爬电距离检查", (12, 24, 18, 46, 14, 13, 13, 14, 15, 12, 57, 24, 19,
-                                        18, 19, 37))
+    inline, appendix = pcb_figures(rows, pcb.get("figures"))
+    label_width = max((display_width(figure["inlineLabel"]) for figure in inline.values()), default=0)
+    position_width = min(60, max(46, math.ceil(label_width) + 3))
+    sheet = report.sheet(PCB_SHEET, (12, 24, 18, position_width, 14, 13, 13, 14, 15, 12, 57, 24, 19,
+                                    18, 19, 37))
     report.title(sheet, f"{data['project']} · PCB 爬电距离检查")
     labels = ("编号", "检查边界", "量测项目", "网络、端点与位置", "工作电压\nVrms (V)", "底线 J\n(mm)",
               "推荐值 K\n(mm)", "量测值\n(mm)", "距推荐余量\n(mm)", "AI结论", "AI备注与证据",
@@ -871,11 +965,19 @@ def pcb_sheet(report, data, rows):
     table(sheet, header, len(rows), "PcbSafetyReview", labels)
     number_columns = (5, 6, 7, 8, 9, 14, 15)
     for index, row in enumerate(rows, first):
-        values = (row["id"], row["boundary"], row["metric"], row["location"], row.get("vrms"), row.get("limit"),
-                  row.get("target"), row.get("measured"), None, row["status"], row["note"], row["rule"], None,
+        figure = inline.get(row["id"])
+        location, note = row["location"], row["note"]
+        if figure:
+            note = pcb_inline_note(row, figure, pcb["sources"])
+            location = figure["inlineLabel"]
+        values = (row["id"], row["boundary"], row["metric"], location, row.get("vrms"), row.get("limit"),
+                  row.get("target"), row.get("measured"), None, row["status"], note, row["rule"], None,
                   row.get("nativeMeasured"), row.get("confirmedSlotMeasured"), row.get("slotEvidence"))
-        entry(sheet, index, values, first=first, engineer_column=13, minimum=34,
+        entry(sheet, index, values, first=first, engineer_column=13,
+              minimum=PCB_IMAGE_ROW_HEIGHT if figure else 34,
               centered=(1, 3, 10, 13), right=number_columns)
+        if figure:
+            add_pcb_inline_figure(report, sheet, index, figure)
         report.detail(sheet, index, 1, row["id"], 13)
         if row["status"] == "NG" or row["amber"]:
             status = "低于公司推荐" if row["amber"] else row["status"]
@@ -911,7 +1013,7 @@ def pcb_sheet(report, data, rows):
     band(sheet, last + 2, "取证文件与量测口径", bold=True)
     for index, source in enumerate(pcb["sources"], last + 3):
         band(sheet, index, source, fill=SCOPE_BG)
-    report.figures(sheet, last + len(pcb["sources"]) + 4, pcb.get("figures"), "量测局部图")
+    report.figures(sheet, last + len(pcb["sources"]) + 4, appendix, "量测局部图")
     sheet.freeze_panes = f"A{first}"
 
 
@@ -952,7 +1054,9 @@ def missing_materials_sheet(report, data, rows):
     for column, color in zip(range(1, 9, 2), (PALE, *MATERIAL_STATUSES.values())):
         metric(sheet.cell(2, column), color)
         metric(sheet.cell(2, column + 1), color)
-    band(sheet, 3, "按提供方或类别筛选，可直接发给供应商或协同方补件。浅黄色列供工程师登记收件与核对结果。")
+    band(sheet, 3, "仅汇总需供应商或跨专业提供的定制器件规格书、项目基线、制造与实测资料等。"
+         "通用市售标准器件规格书由审图方自主查证，禁止在此向工程师或供应商索要。"
+         "可按提供方或类别筛选，浅黄色列供工程师登记收件与核对结果。")
     labels = ("编号", "类别", "优先级", "提供方", "需补充资料名称", "关联位号／范围",
               "补充目的与验收要点", "状态", "工程师收件核对")
     table(sheet, 4, len(rows), "MissingMaterials", labels)
@@ -1145,6 +1249,101 @@ def verify_materials_sheet(sheet, reference):
                     cell.number_format == expected.number_format, f"{label} 样式回读不符。")
 
 
+def verify_schematic_sheet(sheet, details):
+    last = 6 + len(details)
+    require(sheet.freeze_panes == "C7" and sheet["B6"].value == "位号" and
+            sheet["H6"].value == "AI选型结论", "原理图评审明细表头或冻结位置回读不符。")
+    require(all(row == expected for expected, (row, *_) in enumerate(details, 7)),
+            "原理图评审逐位号明细须从第 7 行开始连续排列。")
+    require(not any(dim.hidden or dim.collapsed or dim.outlineLevel for dim in sheet.row_dimensions.values()) and
+            not any(dim.hidden for dim in sheet.column_dimensions.values()),
+            "原理图评审含折叠或隐藏的行列。")
+    if details:
+        table_range = f"A6:L{last}"
+        detail_table = sheet.tables.get("SchematicSelection")
+        require(detail_table is not None and detail_table.ref == table_range and
+                detail_table.autoFilter is not None and detail_table.autoFilter.ref == table_range,
+                "原理图评审逐器件明细的筛选范围回读不符。")
+
+    summary_row = max(7, last) + 2
+    first_module = summary_row + 2
+    require(sheet[f"A{summary_row}"].value == "功能模块汇总" and
+            sheet[f"B{summary_row + 1}"].value == "位号总数" and
+            all(cell.value is None for cell in sheet[summary_row - 1]),
+            "原理图评审底部模块汇总位置回读不符。")
+    target = f"#{quote_sheetname(sheet.title)}!"
+    require(sheet["E5"].value == f'=HYPERLINK("{target}A{summary_row}","↓ 模块汇总")' and
+            sheet[f"E{summary_row}"].value == f'=HYPERLINK("{target}C7","↑ 返回顶部")',
+            "原理图评审模块汇总跳转回读不符。")
+
+    modules = list(dict.fromkeys(sheet[f"A{row}"].value for row in range(7, last + 1)))
+    if modules:
+        last_module = first_module + len(modules) - 1
+        kpi = sheet["A5"]
+        require(kpi.data_type == "f" and all(
+            f"{function}({column}{first_module}:{column}{last_module})" in kpi.value
+            for column, function in zip("ABCD", ("COUNTA", "SUM", "SUM", "SUM"))),
+            "原理图评审 A5 公式未引用底部模块汇总范围。")
+    for row, module in enumerate(modules, first_module):
+        exact = f"EXACT($A$7:$A${last},$A{row})"
+        statuses = f"$H$7:$H${last}"
+        require(sheet[f"A{row}"].value == module and sheet[f"B{row}"].value == f"=SUMPRODUCT(--{exact})" and
+                sheet[f"C{row}"].value == f'=SUMPRODUCT(--{exact},--({statuses}="不合适"))' and
+                sheet[f"D{row}"].value == f'=SUMPRODUCT(--{exact},--({statuses}="待确认"))',
+                f"原理图评审第 {row} 行模块汇总公式或模块名称回读不符。")
+
+
+def verify_schematic_dashboard(sheet, dashboard_sheet, report):
+    name = sheet.title
+    target = quote_sheetname(name)
+    last = 6 + len(report.details.get(name, ()))
+    region = f"{target}!H7:H{last}"
+    counts = f'=COUNTIF({region},"不合适")+COUNTIF({region},"待确认")' if last >= 7 else 0
+    require(dashboard_sheet["A5"].value == name and dashboard_sheet["B5"].value == counts and
+            sheet["L1"].value == f'=HYPERLINK("#{quote_sheetname(DASHBOARD_SHEET)}!A1","← 返回总览")',
+            "原理图评审总览统计范围或返回总览跳转回读不符。")
+    expected = Counter()
+    for _, source, row, key, *_ in report.problems:
+        if source == name:
+            key_column = 2 if 7 <= row <= last else 1
+            require(sheet.cell(row, key_column).value == key, f"原理图评审总览跳转目标 {key} 定位不符。")
+            expected[key, f'=HYPERLINK("#{target}!A{row}","查看")'] += 1
+    actual = Counter((cells[1].value, cells[-1].value) for cells in
+                     dashboard_sheet.iter_rows(min_row=5, min_col=2, max_col=7) if cells[0].value == name)
+    require(actual == expected, "整改总览至原理图评审的明细跳转回读不符。")
+
+
+def pcb_position_anchors(sheet):
+    return [image.anchor for image in sheet._images if isinstance(image.anchor, OneCellAnchor)
+            and image.anchor._from.col == PCB_POSITION_COLUMN - 1]
+
+
+def verify_pcb_figures(sheet, reference):
+    expected = pcb_position_anchors(reference)
+    actual = pcb_position_anchors(sheet)
+    require(len(actual) == len(expected) and len(sheet._images) == len(reference._images),
+            f"{sheet.title} 局部图数量或行内锚点回读不符。")
+    for anchor, expected_anchor in zip(actual, expected):
+        row = expected_anchor._from.row + 1
+        cell = sheet.cell(row, PCB_POSITION_COLUMN)
+        info = f"{sheet.title}!{cell.coordinate}"
+        require(anchor._from == expected_anchor._from and anchor.ext == expected_anchor.ext,
+                f"{info} 局部图锚点或大小回读不符。")
+        image_bottom = pixels_to_points(EMU_to_pixels(anchor._from.rowOff + anchor.ext.cy))
+        height = sheet.row_dimensions[row].height
+        require(height == reference.row_dimensions[row].height and height >= image_bottom,
+                f"{info} 局部图行高回读不符。")
+        require(sheet.column_dimensions[cell.column_letter].width ==
+                reference.column_dimensions[cell.column_letter].width,
+                f"{info} 局部图列宽回读不符。")
+        require(cell.value == reference[cell.coordinate].value and cell.data_type == "s" and
+                cell.font.name == FONT and cell.font.sz == 10 and cell.alignment.vertical == "top" and
+                cell.alignment.shrink_to_fit and not cell.alignment.wrap_text,
+                f"{info} 局部图标签或格式回读不符。")
+        require(sheet.cell(row, 11).value == reference.cell(row, 11).value,
+                f"{info} AI 备注与证据回读不符。")
+
+
 def verify_report(file, report):
     with closing(load_workbook(file)) as workbook, closing(load_workbook(file, data_only=True)) as values:
         require(workbook.sheetnames == report.book.sheetnames, "回读工作表名称或顺序不符。")
@@ -1170,6 +1369,12 @@ def verify_report(file, report):
                 verify_system_sheet(readback, reference)
             elif readback.title == MATERIALS_SHEET:
                 verify_materials_sheet(readback, reference)
+            elif readback.title == PCB_SHEET:
+                verify_pcb_figures(readback, reference)
+            elif readback.title == "原理图评审":
+                verify_schematic_sheet(readback, report.details.get(readback.title, ()))
+                if DASHBOARD_SHEET in workbook.sheetnames:
+                    verify_schematic_dashboard(readback, workbook[DASHBOARD_SHEET], report)
         if SYSTEM_SHEET in workbook.sheetnames:
             name = "原理图评审"
             for row, *_ in report.details.get(name, ()):
