@@ -1,6 +1,22 @@
 # VeSync PCBA 供应商资料初筛
 
-供 VeSync 电子工程师审核供应商提交的原理图、PCB 和 BOM。工程师可在 Windows 本机用具备文件访问和脚本执行能力的 Agent 发起审核，默认直接读取受支持的原生二进制 Altium `.SchDoc` 和 `.PcbDoc`。没有安装 Altium Designer（AD）或没有连接 RDP 的工程师也可以运行。报告可交付为本地 Excel 或飞书电子表格。完整审核交付四张基础表，按需追加「整机协同排查」和「待补充资料清单」。PCB 距离检查也可单独交付。
+## PCBA 全链路硬件套件
+
+前置设计使用 [PCBA 系统框架图生成](pcba-block-diagram/SKILL.md)。输入 Altium 原生 `.SchDoc`、设计证据 JSON 或由 Agent 整理的自然语言需求，可生成带逐脚 Pin 表的 SVG、2× PNG、可编辑 Draw.io 与 Excel。正式发布前可在本地预检飞书云文档或画板命令。供应商送审后使用 [PCBA 供应商资料初筛](pcba-supplier-review/SKILL.md) 完成原理图、PCB、BOM 及 Checklist 审核。
+
+- 仅出图时，解压 [框架图独立包](downloads/pcba-block-diagram.zip)，将 `pcba-block-diagram/` 安装到 Agent 的 Skills 目录。包内含只读原理图引擎。
+- 同时使用前置设计和供应商审核时，解压 [全链路套件](downloads/pcba-hardware-suite.zip)，将两份 Skill 目录并排安装。按供应商审核 Skill 的说明安装其额外依赖。
+- 框架图需要 Python 3.10+、`Pillow`、`openpyxl`，直读原理图另需 `olefile`。从两个目录的上级运行以下命令，或调用 `$pcba-block-diagram` 描述目标和输入。 [飞书发布说明](pcba-block-diagram/references/feishu-publish.md)
+
+```powershell
+python -m pip install olefile Pillow openpyxl
+python pcba-block-diagram/scripts/build_block_diagram.py --sch Control.SchDoc --out diagram-output
+python pcba-block-diagram/scripts/package_suite.py
+```
+
+源码仓库里的打包命令生成两份 ZIP。
+
+供 VeSync 电子工程师审核供应商提交的原理图、PCB 和 BOM。工程师可在 Windows 本机用具备文件访问和脚本执行能力的 Agent 发起审核，默认直接读取受支持的原生二进制 Altium `.SchDoc` 和 `.PcbDoc`。没有安装 Altium Designer（AD）或没有连接 RDP 的工程师也可以运行。报告可交付为本地 Excel 或飞书电子表格。完整审核交付四张基础表，按需追加「PCB图纸评审」「整机协同排查」和「待补充资料清单」。PCB 距离检查与图纸评审均可单独交付。
 
 > **验证状态**　公开回归使用合成夹具，覆盖原理图子电路、PCB 开孔与距离、黄色 OK、Excel 回读及模拟飞书回读。RDP 自动取证仍待真实会话端到端验收。
 
@@ -10,9 +26,12 @@
 
 | Agent | 实测模型 | 推理档位 |
 | --- | --- | --- |
+| Codex | GPT-6.3 Astra | High，已用合成板验证整板和局部图辨读 |
 | Codex | GPT-6.2 Sol | Ultra |
 | Antigravity | Hydrogen | Extra High |
 | 电脑版豆包 | 测试时所用模型未记录 | 未记录 |
+
+本机模型目录中 `gpt-6.3-astra` 标注 `supports_image_detail_original=true` 和 272K 上下文。视觉复核推荐先读摘要、再按问题编号看原图。看图接口支持时显式选 `detail=original`。本次验证覆盖五张合成 PNG 的辨读，工具未提供显式细节档位，原像素传输及真实工程板效果待验。[原分辨率复核流程](pcba-supplier-review/references/pcb-drawing-review.md#原分辨率视觉复核)
 
 执行完整审核需要 Agent 能读取 Skill 和授权的本地工程文件、运行脚本，并回读报告。安装和调用方式按所用 Agent 的配置执行。
 
@@ -137,6 +156,20 @@ python pcba-supplier-review/scripts/pcb_geometry.py --outer-clearance-only --pcb
 
 原生 SCH 和 PCB 或同版编译网表可生成初级、次级、桥接中点及未分域的网络候选。每条量测可附有来源的工作电压、CTI、污染等级和涂覆资质，以并列查看 IEC 参考、公司 J/K 和生效限值。载流温升、MLCC 板边及内层几何另有工艺初筛入口。[工程取证工具](pcba-supplier-review/references/engineering-review.md) · [IEC 距离参考与公司 J/K](pcba-supplier-review/references/pcb-distance.md#iec-距离参考与公司-jk)
 
+## PCB 图纸评审
+
+以同版 `.PcbDoc` 为输入，可另给 `--design design.json` 和 `--plan plan.json`。从仓库根目录运行下列命令，使用新的输出路径。几何依赖使用 Shapely 2.x。
+
+```powershell
+python -m pip install olefile "shapely>=2" pillow openpyxl
+python pcba-supplier-review/scripts/pcb_drawing_review.py --pcb board.PcbDoc --out evidence.json --summary-out summary.json --figures-dir views --render-overview --review-out pcb-review-fragment.json
+python pcba-supplier-review/scripts/build-review.py --pcb-review-only --dashboard pcb-review-fragment.json drawing.xlsx
+```
+
+扫描覆盖板框和叠构、MLCC 板边方向与热距、功率走线与换层过孔、关键环路与 EMI、焊盘和丝印 DFM。第六项为整板和异常定位图的视觉复核。用原始 PNG 对照同版丝印、阻焊和装配图，将所见写回片段的 `finding`、`decision`、`action` 后再出正式报告。缺少制造依据时保留缺口。图纸筛查与安规距离的 J/K 判定分别记录。
+
+完整审核将片段的 `pcbReview` 并入原 `review.json` 顶层，省略、`null` 和 `[]` 均保持原表序。启用全部章节与总览时共八张表。F 列行图与表尾整板图可随工作簿发布，飞书需逐格回读图片 token。[计划、判据及原图复核](pcba-supplier-review/references/pcb-drawing-review.md) · [独立表字段](pcba-supplier-review/references/workbook.md#pcb-图纸评审)
+
 ## RDP 端到端验收
 
 在真实会话中用远程 AD 打开本批次指定的 `.SchDoc` 和 `.PcbDoc`。从两份图档定位同一代表位号并读取原理图参数及 PCB 封装，将证据回传本机并核对该位号的 BOM 原行。将证据写入本地 Excel，重新打开并核对报告中的代表位号和来源。以上步骤全部完成后才记录 RDP 端到端通过。登录和文件往返分别记录为会话及通道状态。[完整验收条件](pcba-supplier-review/references/rdp.md#真实会话端到端验收)
@@ -151,6 +184,7 @@ python pcba-supplier-review/scripts/pcb_geometry.py --outer-clearance-only --pcb
 | 原理图Checklist | 保留条款原文、级别和历史记录。此次审核结果填写在「AI结论」「AI备注」两列，历史结果供回查。 |
 | 原理图与BOM | 按位号比对原图参数、图示封装、BOM 原描述、原厂型号和原表位置，保留主料、替代料、预留件、单侧位号及无位号物料。 |
 | PCB爬电距离检查 | 分别记录电气间隙、爬电、槽宽和板边距离，保留网络、层、端点、条款、安规限值和公司推荐值。 |
+| PCB图纸评审（按需） | 按工程维度查看原生量测、行内定位图、视觉复核和整改建议，工程师在 K 列填写结论。 |
 | 整机协同排查（按需） | 按事项汇总关联位号、已核依据、待整机或其他专业提供的证据、协同角色和状态。确认结论列留给工程师填写。 |
 | 待补充资料清单（按需） | 集中登记需供应商或协同部门补充的定制器件规格书及项目资料，按提供方、类别或状态筛选。工程师收件核对列留空。 |
 

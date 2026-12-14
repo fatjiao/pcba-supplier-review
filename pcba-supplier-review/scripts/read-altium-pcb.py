@@ -156,7 +156,8 @@ def valid_ref(value):
     return bool(value and value.strip("?") and value.casefold() not in {"designator", ".designator"})
 
 
-def text_evidence(ole, components, warnings):
+def text_evidence(ole, components, warnings, *, overlays=None):
+    """Optionally retain all overlay anchors, including free text with no owner flags."""
     scope = "Texts6"
     if not ole.exists(f"{scope}/Header") and not ole.exists(f"{scope}/Data"):
         warnings.append("Texts6 is absent; source identifiers cannot establish physical PCB designators")
@@ -168,20 +169,26 @@ def text_evidence(ole, components, warnings):
         if len(body) < 40:
             raise ValueError(f"Truncated Texts6[{index}] at {offset}")
         owner = integer(body, 7, "H")
-        if len(body) < EXTENDED_TEXT_MIN_LENGTH:
+        extended = len(body) >= EXTENDED_TEXT_MIN_LENGTH
+        overlay = overlays is not None and body[0] in (33, 34)
+        if not extended:
             short_owner_records += owner != NO_OWNER_OR_NET
+        flagged = extended and (body[40] or body[41])
+        if not flagged and not overlay:
             continue
-        if not (body[40] or body[41]):
-            continue
-        unicode_index = integer(body, WIDE_TEXT_INDEX_OFFSET)
+        unicode_index = integer(body, WIDE_TEXT_INDEX_OFFSET) if extended else None
         entry = unicode.get(unicode_index)
         evidence = {"index": index, "offset": offset, "owner_index": owner if owner != NO_OWNER_OR_NET else None,
                     "layer_code": body[0], "layer": V6_LAYER_NAMES.get(body[0]),
-                    "is_comment": bool(body[40]), "is_designator": bool(body[41])}
+                    "is_comment": bool(extended and body[40]), "is_designator": bool(extended and body[41])}
         if entry is None:
             evidence["text"] = decode_pascal(legacy, f"Texts6[{index}]", warnings)
         else:
             evidence.update(text=entry["text"], wide_string_index=unicode_index, wide_string_offset=entry["offset"])
+        if overlay:
+            overlays.append({**evidence, "xy_mm": list(units(body, 13, 2))})
+        if not flagged:
+            continue
         if owner >= len(components):
             orphan_texts.append(evidence)
             continue
@@ -271,7 +278,7 @@ def duplicate_refs(groups):
             for entries in groups.values() if len(entries) > 1]
 
 
-def pcb_pads(ole, components, nets, layer_names, warnings):
+def pcb_pads(ole, components, nets, layer_names, warnings, *, geometry_blocks=None):
     rows = []
     for index, offset, (name, _, _, _, body, extra) in records(ole, "Pads6", 2, blocks=6):
         if len(body) < 61:
@@ -299,6 +306,8 @@ def pcb_pads(ole, components, nets, layer_names, warnings):
             else:
                 warnings.append(f"Pads6[{index}] owner index {owner} is outside Components6")
         rows.append(row)
+        if geometry_blocks is not None:
+            geometry_blocks[index] = (body, extra)
     return rows
 
 

@@ -196,13 +196,17 @@ def rendered_openings(board, native):
     return openings
 
 
-def draw_component_labels(draw, labels, pixels, panel, points, end_pixels, maximum):
+def draw_component_labels(draw, labels, pixels, panel, points, end_pixels, maximum, *, marker_radius=7):
     occupied = []
     protected = (LineString(points) if points else MultiPoint(end_pixels)).buffer(7)
+    offsets = [(18, -22), (-18, -22), (18, 22), (-18, 22), (35, 0), (-35, 0)]
+    if marker_radius > 7:
+        protected = protected.union(MultiPoint(end_pixels).buffer(marker_radius))
+        offsets.extend([(0, -43), (0, 43), (60, 0), (-60, 0), (52, 40), (-52, -40)])
     label_font = font(25)
     for label, point in labels:
         x, y = pixels(point)
-        for dx, dy in ((18, -22), (-18, -22), (18, 22), (-18, 22), (35, 0), (-35, 0)):
+        for dx, dy in offsets:
             center = x + dx, y + dy
             left, top, right, bottom = draw.textbbox(center, label, font=label_font, anchor="mm")
             bounds = (left - 5, top - 3, right + 5, bottom + 3)

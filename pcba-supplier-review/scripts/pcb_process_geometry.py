@@ -33,9 +33,14 @@ def optional_records(ole, stream, *args, **kwargs):
         yield from records(ole, stream, *args, **kwargs)
 
 
-def board_outline(ole):
-    regions = [region_polygon(data)[1] for _, _, (data,) in records(ole, "BoardRegions", 11)]
-    parts = [part for region in regions if region is not None for part in polygon_parts(region)]
+def board_outline(ole, *, provenance=None):
+    parts = []
+    for index, offset, (data,) in records(ole, "BoardRegions", 11):
+        region = region_polygon(data)[1]
+        if region is not None:
+            parts.extend(polygon_parts(region))
+            if provenance is not None:
+                provenance.extend((index, offset, part) for part in polygon_parts(region))
     if not parts:
         raise ValueError("No supported BoardRegions outline in the PCB document")
     return shapely.union_all(parts)
@@ -226,6 +231,25 @@ def pad_drill(data, extra):
     raise ValueError(f"Unsupported drill shape {shape}")
 
 
+def via_dimensions(data, order):
+    """Return the drill and layer-specific land diameters across the verified span."""
+    x, y, diameter, hole = units(data, 13, 4)
+    start, end = data[29:31]
+    mode = data[74] if len(data) > 74 else 0
+    if (start not in order or end not in order or start == end or hole <= 0
+            or mode not in (0, 1, 2) or (mode and len(data) < 203)):
+        raise ValueError("unsupported span, drill or via diameter table")
+    first, last = sorted((order.index(start), order.index(end)))
+    sizes = {}
+    for layer in order[first:last + 1]:
+        size = diameter
+        if mode and layer in (*INNER_SIGNALS, *OUTER):
+            slot = 1 if mode == 1 and layer in INNER_SIGNALS else layer - 1
+            size = units(data, 75 + 4 * slot, 1)[0]
+        sizes[layer] = size
+    return Point(x, y), hole, sizes
+
+
 def inner_contacts(ole, order, nets, components, diagnostics):
     """Return plated drill/contact envelopes and additional inner pad lands by layer."""
     internal = order[1:-1]
@@ -236,23 +260,15 @@ def inner_contacts(ole, order, nets, components, diagnostics):
                       pad, stream, index, offset, polygon)
 
     for index, offset, (data,) in optional_records(ole, "Vias6", 3):
-        x, y, diameter, hole = units(data, 13, 4)
-        start, end = data[29:31]
-        mode = data[74] if len(data) > 74 else 0
-        if (start not in order or end not in order or start == end or hole <= 0
-                or mode not in (0, 1, 2) or (mode and len(data) < 203)):
-            diagnostics.append(f"Vias6[{index}]: unsupported span, drill or via diameter table")
+        try:
+            center, hole, sizes = via_dimensions(data, order)
+        except ValueError as error:
+            diagnostics.append(f"Vias6[{index}]: {error}")
             continue
-        first, last = sorted((order.index(start), order.index(end)))
-        center = Point(x, y)
         drill = center.buffer(hole / 2, quad_segs=64)
-        for layer in order[first:last + 1]:
+        for layer, land_size in sizes.items():
             if layer not in internal:
                 continue
-            land_size = diameter
-            if mode and layer in INNER_SIGNALS:
-                slot = 1 if mode == 1 else layer - 1
-                land_size = units(data, 75 + 4 * slot, 1)[0]
             envelope = center.buffer(max(hole, land_size) / 2, quad_segs=64)
             contacts[layer].append((feature(data, layer, "Vias6", index, offset, envelope), drill))
 
@@ -287,7 +303,8 @@ def inner_contacts(ole, order, nets, components, diagnostics):
     return contacts, lands
 
 
-def saved_inner_copper(ole, signal_layers, nets, components, diagnostics):
+def saved_inner_copper(ole, signal_layers, nets, components, diagnostics, *, board_cutouts=None):
+    """Decode saved positive copper on selected signals, also usable for outer faces."""
     copper, cutouts = defaultdict(list), defaultdict(list)
     void_eligible = set()
     pours = {index: fields for index, _, fields in NATIVE.properties(ole, "Polygons6")} if ole.exists(
@@ -296,6 +313,12 @@ def saved_inner_copper(ole, signal_layers, nets, components, diagnostics):
     for stream, record_type in (("Tracks6", 4), ("Arcs6", 1), ("Fills6", 6), ("Regions6", 11)):
         for index, offset, (data,) in optional_records(ole, stream, record_type):
             layer = data[0]
+            if stream == "Regions6" and board_cutouts is not None:
+                fields, polygon = region_polygon(data)
+                if fields.get("ISBOARDCUTOUT") == "TRUE":
+                    if polygon is not None and not polygon.is_empty:
+                        board_cutouts.append((index, offset, polygon))
+                    continue
             if layer not in signal_layers or data[2] == 2:
                 continue
             if stream in {"Tracks6", "Arcs6"} and data[1] & 2:
@@ -312,7 +335,8 @@ def saved_inner_copper(ole, signal_layers, nets, components, diagnostics):
                 x1, y1, x2, y2 = units(data, 13, 4)
                 polygon = rotate(box(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)), integer(data, 29, "d"))
             else:
-                fields, polygon = region_polygon(data)
+                if board_cutouts is None:
+                    fields, polygon = region_polygon(data)
                 if fields.get("ISBOARDCUTOUT") == "TRUE" or fields.get("KIND") not in (None, "0"):
                     if fields.get("KIND") == "1" and polygon is not None:
                         cutouts[layer].append(polygon)

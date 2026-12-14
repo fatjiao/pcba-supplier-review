@@ -22,7 +22,7 @@ from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, OneCellAnchor
 from openpyxl.drawing.xdr import XDRPositiveSize2D
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter, quote_sheetname
+from openpyxl.utils import get_column_letter, quote_sheetname, range_boundaries
 from openpyxl.utils.indexed_list import IndexedList
 from openpyxl.utils.units import EMU_to_pixels, pixels_to_EMU, pixels_to_points
 from openpyxl.worksheet.datavalidation import DataValidation
@@ -59,6 +59,12 @@ MATERIALS_SHEET = "待补充资料清单"
 DASHBOARD_SHEET = "工程师整改总览"
 PCB_SHEET = "PCB爬电距离检查"
 PCB_POSITION_COLUMN = 4
+PCB_REVIEW_SHEET = "PCB图纸评审"
+PCB_REVIEW_POSITION_COLUMN = 6
+PCB_REVIEW_FIELDS = ("id", "category", "priority", "item", "target", "location",
+                     "standard", "finding", "decision", "action")
+PCB_REVIEW_DECISIONS = {"OK": GREEN, "关注": AMBER, "NG": RED, "待确认": WARN, "NC": GRAY}
+PCB_REVIEW_ALERTS = ("NG", "关注", "待确认")
 PCB_IMAGE_MAX_WIDTH, PCB_IMAGE_MAX_HEIGHT = 276, 142
 PCB_IMAGE_LEFT, PCB_IMAGE_TOP, PCB_IMAGE_ROW_HEIGHT = 4, 24, 130
 PCB_TRACE_PREFIX = re.compile(r"(?:^|(?<=。))[ \t]*(?:原位点与记录|原定位与端点|局部图依据)[ \t]*[：:]?[ \t]*")
@@ -321,6 +327,71 @@ def validated_pcb_rows(pcb):
         margin = status != "NC" and comparable and target is not None and row.get("marginAllowed") is not False
         validated.append(dict(row, amber=amber, margin=margin))
     return validated
+
+
+def validated_pcb_review(data):
+    review = data.get("pcbReview")
+    if review is None or review == []:
+        return None
+    require(isinstance(review, dict), "pcbReview 须为对象。")
+    require_text(review.get("scope"), "pcbReview.scope")
+    require_material_text(review["scope"], "pcbReview.scope")
+    sources = review.get("sources")
+    require(isinstance(sources, list) and sources, "pcbReview.sources 须为非空来源列表。")
+    for source in sources:
+        require_text(source, "pcbReview.sources")
+        require_material_text(source, "pcbReview.sources")
+    summary = review.get("boardSummary")
+    if summary is not None:
+        require(isinstance(summary, (str, dict)), "pcbReview.boardSummary 须为文本或对象。")
+        require_material_text(pcb_board_summary(summary), "pcbReview.boardSummary")
+    rows = object_rows(review, "rows", "pcbReview.rows")
+    require(rows, "pcbReview.rows 缺少图纸评审明细。")
+    ids = unique_strings([row.get("id") for row in rows], "pcbReview.rows 编号")
+    for row in rows:
+        label = row["id"]
+        require(re.fullmatch(r"PCBR-(?!0+$)[0-9]{2,}", label),
+                f"pcbReview 编号 {label} 须为 PCBR- 加至少两位数字，从 PCBR-01 起。")
+        for field in PCB_REVIEW_FIELDS:
+            require_text(row.get(field), f"{label} {field}")
+            require_material_text(row[field], f"{label} {field}")
+        require(row["priority"] in PRIORITIES, f"{label} priority 须为 P0、P1、P2 或 Info。")
+        require(row["decision"] in PCB_REVIEW_DECISIONS, f"{label} decision 须为 OK、关注、NG、待确认或 NC。")
+        if "inlineLabel" in row:
+            require_text(row["inlineLabel"], f"{label} inlineLabel")
+            require_material_text(row["inlineLabel"], f"{label} inlineLabel")
+        image = row.get("inlineImage")
+        if image is not None:
+            if isinstance(image, str):
+                require_text(image, f"{label} inlineImage")
+            else:
+                validate_review_figure(image, ids, label)
+    if "figures" in review:
+        for figure in object_rows(review, "figures", "pcbReview.figures"):
+            validate_review_figure(figure, ids)
+    return review
+
+
+def pcb_board_summary(summary):
+    if isinstance(summary, dict):
+        return " · ".join(f"{key} {value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)}"
+                          for key, value in summary.items())
+    return summary or ""
+
+
+def validate_review_figure(figure, ids, owner=None):
+    require(isinstance(figure, dict), "pcbReview 图片须为对象。")
+    require_text(figure.get("file") or figure.get("path"), "pcbReview 图片路径")
+    for key in ("inlineLabel", "title", "caption", "source", "evidence"):
+        if key in figure:
+            require_text(figure[key], f"pcbReview 图片 {key}")
+            require_material_text(figure[key], f"pcbReview 图片 {key}")
+    if "appendix" in figure:
+        require(type(figure["appendix"]) is bool, "pcbReview 图片 appendix 须为布尔值。")
+    row_id = figure.get("rowId")
+    if row_id is not None:
+        require(isinstance(row_id, str) and row_id in ids and (owner is None or owner == row_id),
+                f"pcbReview 图片 rowId {row_id} 与明细不匹配。")
 
 
 def natural_key(value):
@@ -850,8 +921,8 @@ def comparison_sheet(report, data, inventory):
     sheet.freeze_panes = "B9"
 
 
-def pcb_figures(rows, figures):
-    eligible = {row["id"]: row for row in rows if row["status"] == "NG" or row["amber"]}
+def pcb_figures(rows, figures, *, drawing_review=False):
+    eligible = {row["id"]: row for row in rows if drawing_review or row["status"] == "NG" or row["amber"]}
     inline, appendix = {}, []
     for row in rows:
         figure = row.get("inlineImage")
@@ -895,8 +966,8 @@ def appendix_figure(figure):
     return figure.get("appendix") is True or figure.get("placement") == "appendix"
 
 
-def add_pcb_inline_figure(report, sheet, index, figure):
-    cell = sheet.cell(index, PCB_POSITION_COLUMN)
+def add_pcb_inline_figure(report, sheet, index, figure, column=PCB_POSITION_COLUMN):
+    cell = sheet.cell(index, column)
     cell.alignment = Alignment(horizontal="left", vertical="top", shrink_to_fit=True)
     image = report.load_figure(figure, f"{cell.coordinate} 量测局部图")
     scale = min(1, PCB_IMAGE_MAX_WIDTH / image.width, PCB_IMAGE_MAX_HEIGHT / image.height)
@@ -1017,6 +1088,62 @@ def pcb_sheet(report, data, rows):
     sheet.freeze_panes = f"A{first}"
 
 
+def pcb_review_sheet(report, data, review):
+    rows = review["rows"]
+    inline, appendix = pcb_figures(rows, review.get("figures"), drawing_review=True)
+    label_width = max((display_width(figure["inlineLabel"]) for figure in inline.values()), default=0)
+    position_width = min(60, max(46, math.ceil(label_width) + 3))
+    sheet = report.sheet(PCB_REVIEW_SHEET, (14, 22, 13, 28, 29, position_width, 38, 56, 13, 54, 24))
+    title = " · ".join(filter(None, (data.get("project"), "PCB 图纸评审")))
+    report.title(sheet, title)
+    band(sheet, 2, review["scope"], fill=SCOPE_BG)
+    summary = pcb_board_summary(review.get("boardSummary"))
+    band(sheet, 3, summary or "按维度筛选，结合局部定位与图档核对结论。浅黄色列供工程师填写。", fill=SCOPE_BG)
+
+    first, last = 6, 5 + len(rows)
+    entry(sheet, 4, ("总数", None, "NG", None, "关注·待确认", None, "OK", None, "NC", None, None),
+          first=4, centered=range(1, 11), vertical="center")
+    counts = Counter(row["decision"] for row in rows)
+    report.formula(sheet, "B4", f"=COUNTA(A{first}:A{last})", len(rows))
+    for column, codes in zip("DFHJ", (("NG",), ("关注", "待确认"), ("OK",), ("NC",))):
+        expression = "+".join(f'COUNTIF(I{first}:I{last},"{code}")' for code in codes)
+        report.formula(sheet, f"{column}4", "=" + expression, sum(counts[code] for code in codes))
+    for column, color in zip(range(1, 11, 2), (PALE, RED, WARN, GREEN, GRAY)):
+        metric(sheet.cell(4, column), color)
+        metric(sheet.cell(4, column + 1), color)
+    labels = ("编号", "评审维度", "优先级", "检查项", "涉及位号／网络", "图面定位与附图",
+              "规范／判据", "实测几何与视觉复核结果", "结论", "整改建议与证据溯源", "工程师复核结论")
+    table(sheet, 5, len(rows), "PcbDrawingReview", labels)
+    for index, row in enumerate(rows, first):
+        figure = inline.get(row["id"])
+        record = row.copy()
+        if figure:
+            record["location"] = figure["inlineLabel"]
+            # Keep original evidence when the one-line locator replaces a longer description.
+            for trace in (row["location"], figure.get("evidence") or figure.get("source")):
+                if trace and trace != record["location"] and trace not in record["action"]:
+                    record["action"] += "\n" + " ".join(trace.split())
+        values = [record[key] for key in PCB_REVIEW_FIELDS] + [None]
+        entry(sheet, index, values, first=first, engineer_column=11,
+              minimum=PCB_IMAGE_ROW_HEIGHT if figure else 34, centered=(1, 3, 9, 11))
+        if figure:
+            add_pcb_inline_figure(report, sheet, index, figure, PCB_REVIEW_POSITION_COLUMN)
+        report.detail(sheet, index, 1, row["id"], 11)
+        if row["decision"] in PCB_REVIEW_ALERTS:
+            report.problem(sheet, index, row["id"], f'{row["item"]} · {row["target"]}', row["decision"], row)
+    color_codes(sheet, "I", first, last, PCB_REVIEW_DECISIONS)
+    color_codes(sheet, "C", first, last, RISK_CODES)
+    band(sheet, last + 2, "图档及取证来源", bold=True)
+    for index, source in enumerate(review["sources"], last + 3):
+        band(sheet, index, source, fill=SCOPE_BG)
+    figures = []
+    for figure in appendix:
+        name = figure.get("file") or figure.get("path")
+        figures.append({"title": Path(name).name, "source": review["sources"][0], **figure})
+    report.figures(sheet, last + len(review["sources"]) + 4, figures, "PCB 图纸附图")
+    sheet.freeze_panes = "C6"
+
+
 def system_checks_sheet(report, data, rows):
     sheet = report.sheet(SYSTEM_SHEET, (13, 20, 13, 22, 34, 28, 58, 58, 13, 30))
     report.title(sheet, f"{data['project']} · {SYSTEM_SHEET}")
@@ -1089,7 +1216,7 @@ def dashboard(report, data):
     sheet = report.sheet(DASHBOARD_SHEET, (22, 24, 22, 78, 18, 83, 13))
     report.book.move_sheet(sheet, offset=-report.book.index(sheet))
     report.book.active = 0
-    report.title(sheet, f"{data['project']} · 工程师整改总览")
+    report.title(sheet, f"{data.get('project', 'PCB 图纸评审')} · 工程师整改总览")
     band(sheet, 2, data.get("scope") or data["pcbSafety"]["scope"], fill=SCOPE_BG)
     band(sheet, 3, "下列汇总计工作表明细行。整改列表按已给的风险级别排列，"
          "点「查看」跳到原明细。未提供风险级别的行列在已分级行之后。")
@@ -1100,6 +1227,7 @@ def dashboard(report, data):
         "原理图与BOM": ("I", tuple(status + "。" + "*" for status in COMPARISON_STATUSES[:4]),
                      "图表差异／单侧存在／规格待核"),
         "PCB爬电距离检查": ("J", ("NG",), "NG"),
+        PCB_REVIEW_SHEET: ("I", PCB_REVIEW_ALERTS, "／".join(PCB_REVIEW_ALERTS)),
         SYSTEM_SHEET: ("I", ("待排查",), "待排查"),
         MATERIALS_SHEET: ("H", ("待提供",), "待提供"),
     }
@@ -1144,21 +1272,30 @@ def dashboard(report, data):
     sheet.freeze_panes = f"C{header + 1}"
 
 
-def workbook_report(data, source_dir, *, pcb_only=False, with_dashboard=False):
+def workbook_report(data, source_dir, *, pcb_only=False, pcb_review_only=False, with_dashboard=False):
     require(isinstance(data, dict), "审核 JSON 根节点须为对象。")
-    require_text(data.get("project"), "项目名")
-    system_rows = validated_system_checks(data)
-    material_rows = [] if pcb_only else validated_missing_materials(data)
-    inventory = None if pcb_only else validate_complete(data)
-    rows = validated_pcb_rows(data.get("pcbSafety")) if pcb_only or data.get("pcbSafety") is not None else None
+    require(not (pcb_only and pcb_review_only), "--pcb-only 与 --pcb-review-only 不可一起使用。")
+    if not pcb_review_only or "project" in data:
+        require_text(data.get("project"), "项目名")
+    review = None if pcb_only else validated_pcb_review(data)
+    if pcb_review_only:
+        require(review is not None, "--pcb-review-only 需要非空 pcbReview。")
+        data = {**data, "scope": review["scope"]}
+    full = not (pcb_only or pcb_review_only)
+    system_rows = [] if pcb_review_only else validated_system_checks(data)
+    material_rows = validated_missing_materials(data) if full else []
+    inventory = validate_complete(data) if full else None
+    rows = validated_pcb_rows(data.get("pcbSafety")) if pcb_only or (full and data.get("pcbSafety") is not None) else None
     report = Report(source_dir, with_dashboard=with_dashboard)
-    if not pcb_only:
+    if full:
         schematic_sheet(report, data, system_rows)
         checklist_sheet(report, data)
         comparison_sheet(report, data, inventory)
     if rows is not None:
         pcb_sheet(report, data, rows)
-    if system_rows and not pcb_only:
+    if review is not None:
+        pcb_review_sheet(report, data, review)
+    if system_rows and full:
         system_checks_sheet(report, data, system_rows)
     if material_rows:
         missing_materials_sheet(report, data, material_rows)
@@ -1313,19 +1450,19 @@ def verify_schematic_dashboard(sheet, dashboard_sheet, report):
     require(actual == expected, "整改总览至原理图评审的明细跳转回读不符。")
 
 
-def pcb_position_anchors(sheet):
+def pcb_position_anchors(sheet, column=PCB_POSITION_COLUMN):
     return [image.anchor for image in sheet._images if isinstance(image.anchor, OneCellAnchor)
-            and image.anchor._from.col == PCB_POSITION_COLUMN - 1]
+            and image.anchor._from.col == column - 1]
 
 
-def verify_pcb_figures(sheet, reference):
-    expected = pcb_position_anchors(reference)
-    actual = pcb_position_anchors(sheet)
+def verify_pcb_figures(sheet, reference, column=PCB_POSITION_COLUMN, evidence_column=11):
+    expected = pcb_position_anchors(reference, column)
+    actual = pcb_position_anchors(sheet, column)
     require(len(actual) == len(expected) and len(sheet._images) == len(reference._images),
             f"{sheet.title} 局部图数量或行内锚点回读不符。")
     for anchor, expected_anchor in zip(actual, expected):
         row = expected_anchor._from.row + 1
-        cell = sheet.cell(row, PCB_POSITION_COLUMN)
+        cell = sheet.cell(row, column)
         info = f"{sheet.title}!{cell.coordinate}"
         require(anchor._from == expected_anchor._from and anchor.ext == expected_anchor.ext,
                 f"{info} 局部图锚点或大小回读不符。")
@@ -1340,8 +1477,49 @@ def verify_pcb_figures(sheet, reference):
                 cell.font.name == FONT and cell.font.sz == 10 and cell.alignment.vertical == "top" and
                 cell.alignment.shrink_to_fit and not cell.alignment.wrap_text,
                 f"{info} 局部图标签或格式回读不符。")
-        require(sheet.cell(row, 11).value == reference.cell(row, 11).value,
+        require(sheet.cell(row, evidence_column).value == reference.cell(row, evidence_column).value,
                 f"{info} AI 备注与证据回读不符。")
+
+
+def verify_pcb_review_sheet(sheet, reference, dashboard_sheet):
+    name = sheet.title
+    table = sheet.tables.get("PcbDrawingReview")
+    expected_range = reference.tables["PcbDrawingReview"].ref
+    require(table is not None and table.ref == expected_range and table.autoFilter is not None and
+            table.autoFilter.ref == expected_range and sheet.freeze_panes == "C6",
+            f"{name} 筛选范围或冻结位置回读不符。")
+    verify_pcb_figures(sheet, reference, PCB_REVIEW_POSITION_COLUMN, 10)
+    for image, original in zip(sheet._images, reference._images):
+        if isinstance(original.anchor, str):
+            anchor = image.anchor
+            require(isinstance(anchor, OneCellAnchor) and
+                    f"{get_column_letter(anchor._from.col + 1)}{anchor._from.row + 1}" == original.anchor and
+                    anchor.ext.cx == pixels_to_EMU(original.width) and anchor.ext.cy == pixels_to_EMU(original.height),
+                    f"{name} 附图锚点或大小回读不符。")
+    require(sheet.max_row == reference.max_row and sheet.max_column == reference.max_column and
+            sheet.merged_cells.ranges == reference.merged_cells.ranges, f"{name} 行列或合并范围回读不符。")
+    for column, dimension in reference.column_dimensions.items():
+        require(sheet.column_dimensions[column].width == dimension.width, f"{name} {column} 列宽回读不符。")
+    for row, dimension in reference.row_dimensions.items():
+        require(sheet.row_dimensions[row].height == dimension.height <= MAX_ROW_HEIGHT,
+                f"{name} 第 {row} 行行高回读不符。")
+        for cell in sheet[row]:
+            expected = reference[cell.coordinate]
+            label = f"{name}!{cell.coordinate}"
+            require(cell.value == expected.value and cell.data_type == expected.data_type, f"{label} 内容回读不符。")
+            require(cell.font == copy(expected.font) and cell.border == copy(expected.border) and
+                    cell.alignment == copy(expected.alignment) and cell.fill == copy(expected.fill) and
+                    cell.number_format == expected.number_format, f"{label} 样式回读不符。")
+    if dashboard_sheet is not None:
+        target = quote_sheetname(name)
+        last = range_boundaries(expected_range)[3]
+        expected = Counter((cells[0].value, f'=HYPERLINK("#{target}!A{cells[0].row}","查看")')
+                           for cells in sheet.iter_rows(min_row=6, max_row=last)
+                           if cells[8].value in PCB_REVIEW_ALERTS)
+        actual = Counter((cells[2].value, cells[6].value) for cells in dashboard_sheet.iter_rows(min_row=5)
+                         if cells[1].value == name)
+        require(expected == actual and any(cell.value == name for cell in dashboard_sheet["A"]),
+                f"{name} 总览统计或明细跳转回读不符。")
 
 
 def verify_report(file, report):
@@ -1371,6 +1549,9 @@ def verify_report(file, report):
                 verify_materials_sheet(readback, reference)
             elif readback.title == PCB_SHEET:
                 verify_pcb_figures(readback, reference)
+            elif readback.title == PCB_REVIEW_SHEET:
+                verify_pcb_review_sheet(readback, reference,
+                                        workbook[DASHBOARD_SHEET] if DASHBOARD_SHEET in workbook.sheetnames else None)
             elif readback.title == "原理图评审":
                 verify_schematic_sheet(readback, report.details.get(readback.title, ()))
                 if DASHBOARD_SHEET in workbook.sheetnames:
@@ -1408,12 +1589,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("review_json", type=Path)
     parser.add_argument("output_xlsx", type=Path)
-    parser.add_argument("--pcb-only", action="store_true", help="仅生成 PCB 爬电距离检查表。")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pcb-only", action="store_true", help="仅生成 PCB 爬电距离检查表。")
+    mode.add_argument("--pcb-review-only", action="store_true", help="仅生成 PCB 图纸评审表。")
     parser.add_argument("--dashboard", action="store_true", help="附加首页工程师整改总览。")
     args = parser.parse_args()
     data = json.loads(args.review_json.read_text(encoding="utf-8-sig"))
     report = workbook_report(data, args.review_json.resolve().parent, pcb_only=args.pcb_only,
-                             with_dashboard=args.dashboard)
+                             pcb_review_only=args.pcb_review_only, with_dashboard=args.dashboard)
     export_report(report, args.output_xlsx)
     if sys.stdout is not None:
         print(args.output_xlsx.resolve())

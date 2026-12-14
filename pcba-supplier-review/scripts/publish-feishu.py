@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -137,6 +138,11 @@ class Receipt:
         self.data["finished"].append(name)
         self.save()
 
+    def retry(self, name):
+        if name in self.data["finished"]:
+            self.data["finished"].remove(name)
+            self.save()
+
 
 def check_batch(result, count=None):
     total = result.get("total") if count is None else count
@@ -221,10 +227,13 @@ def report_fingerprint(title, folder, sheets):
     return hashlib.sha256(json_text([1, title, folder, content]).encode("utf-8")).hexdigest()
 
 
-def publish_image(api, receipt, target, sheet_name, image):
+def image_step(sheet_name, image):
     # A completed legacy image step may have replaced the image with text.
-    step = f"{sheet_name}:embed-image:{image['cell']}"
-    receipt.step(step, lambda: api.image(target, image))
+    return f"{sheet_name}:embed-image:{image['cell']}"
+
+
+def publish_image(api, receipt, target, sheet_name, image):
+    receipt.step(image_step(sheet_name, image), lambda: api.image(target, image))
 
 
 def comparison_range(value):
@@ -326,6 +335,10 @@ def equivalent(expected, actual):
     return expected == actual
 
 
+class MissingImageError(ValueError):
+    """The correct cell was read successfully, but contains no image token."""
+
+
 def verify_image(api, target, name, image):
     cell = image["cell"]
     result = api.call("+cells-get", *target, "--range", cell, "--include", "value")
@@ -343,10 +356,10 @@ def verify_image(api, target, name, image):
         and isinstance(segment.get("image_token"), str) and segment["image_token"].strip()
         for segment in segments
     ):
-        raise ValueError(f"{name} {cell} 缺少预期的单元格图片。")
+        raise MissingImageError(f"{name} {cell} 缺少预期的单元格图片。")
 
 
-def verify_sheet(api, locator, sheet, remote):
+def verify_sheet(api, locator, sheet, remote, receipt=None):
     name = sheet["name"]
     target = (*locator, "--sheet-id", remote["sheet_id"])
     freeze = sheet["styles"].get("freeze", {})
@@ -379,7 +392,14 @@ def verify_sheet(api, locator, sheet, remote):
                     raise ValueError(f"{name} {area} 第 {row_index + 1} 行第 {col_index + 1} 列内容不符。")
 
     for image in images.values():
-        verify_image(api, target, name, image)
+        try:
+            verify_image(api, target, name, image)
+        except MissingImageError:
+            # A successful write response alone cannot certify a picture.
+            # On resume, repair this cell without overwriting other pictures.
+            if receipt is not None:
+                receipt.retry(image_step(name, image))
+            raise
     if sheet["formula_ranges"]:
         for area in sheet["formula_ranges"]:
             verify_formulas(api, target, sheet, area)
@@ -401,6 +421,18 @@ def verify_sheet(api, locator, sheet, remote):
                 raise ValueError(f"{name} {item['range']} 的下拉选项不完整。")
 
 
+# Preserve string literals, quoted sheet names and structured references verbatim.
+_FORMULA_PART = re.compile(
+    r'''"(?:[^"]|"")*"|'(?:[^']|'')*'|\[[^\]]*\]'''
+    r'|(?<![\w.$:])(?P<cell>[A-Z]+[0-9]+):(?P=cell)(?![\w.$:!])'
+)
+
+
+def normalize_formula(formula):
+    # Feishu may return a single-cell range such as B5:B5 as B5.
+    return _FORMULA_PART.sub(lambda match: match["cell"] or match[0], formula.lstrip("="))
+
+
 def verify_formulas(api, target, sheet, area):
     from openpyxl.utils.cell import column_index_from_string, range_boundaries
 
@@ -416,7 +448,7 @@ def verify_formulas(api, target, sheet, area):
     for row in range(min_row, max_row + 1):
         for col in range(min_col, max_col + 1):
             expected = sheet["cells"][row - 1][col - 1].get("formula")
-            if expected and expected.lstrip("=") != (actual.get((row, col)) or "").lstrip("="):
+            if expected and normalize_formula(expected) != normalize_formula(actual.get((row, col)) or ""):
                 raise ValueError(f"{sheet['name']} 第 {row} 行第 {col} 列的公式不符。")
 
 
@@ -436,6 +468,11 @@ def publish(api, receipt, title, folder, sheets):
                 payload=[{"sheet_id": cloud["sheet_id"], "range": area, "cells": block}],
             ), 1))
         format_sheet(api, receipt, locator, sheet, cloud["sheet_id"])
+
+    # Complete all workbook values and formatting before the last content
+    # writes, including PCB drawing F cells and both full-resolution overviews.
+    for sheet, cloud in zip(sheets, cloud_sheets):
+        name = sheet["name"]
         target = (*locator, "--sheet-id", cloud["sheet_id"])
         for image in sheet.get("embedded_images", []):
             if image["publish"]:
@@ -446,9 +483,19 @@ def publish(api, receipt, title, folder, sheets):
     if [item.get("sheet_name") or item.get("title") for item in cloud_sheets] != [sheet["name"] for sheet in sheets]:
         raise ValueError("回读时在线工作表名称或顺序已变化。")
     for sheet, cloud in zip(sheets, cloud_sheets):
-        verify_sheet(api, locator, sheet, cloud)
+        verify_sheet(api, locator, sheet, cloud, receipt)
     receipt.data["complete"] = True
     receipt.save()
+
+
+def sheet_summary(sheet):
+    summary = {"name": sheet["name"], "range": sheet["range"], "images": sheet["image_count"],
+               "warnings": sheet.get("warnings", [])}
+    if any("placement" in item for item in sheet.get("embedded_images", [])):
+        for kind in ("inline", "appendix"):
+            summary[kind + "_images"] = sum(item["publish"] and item.get("placement") == kind
+                                            for item in sheet["embedded_images"])
+    return summary
 
 
 def main():
@@ -469,8 +516,7 @@ def main():
         sheets = read_workbook(source)
         # Fingerprint the public report content rather than Excel package timestamps.
         fingerprint = report_fingerprint(title, args.folder_token, sheets)
-        summary = [{"name": sheet["name"], "range": sheet["range"], "images": sheet["image_count"],
-                    "warnings": sheet.get("warnings", [])} for sheet in sheets]
+        summary = [sheet_summary(sheet) for sheet in sheets]
         result = {"identity": "bot", "title": title, "sheets": summary}
         if args.dry_run:
             print(json_text({**result, "status": "dry-run"}))

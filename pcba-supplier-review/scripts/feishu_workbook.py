@@ -14,7 +14,7 @@ from openpyxl import load_workbook
 from openpyxl.cell.cell import MergedCell
 from openpyxl.drawing.image import PILImage
 from openpyxl.styles.colors import COLOR_INDEX
-from openpyxl.utils.cell import column_index_from_string, get_column_letter
+from openpyxl.utils.cell import column_index_from_string, get_column_letter, range_boundaries
 from openpyxl.utils.datetime import WINDOWS_EPOCH, to_excel
 from openpyxl.utils.units import EMU_to_pixels
 
@@ -31,6 +31,7 @@ BORDER_STYLES = {
     'slantDashDot': ('dashed', 'medium'),
 }
 VERIFY_ROWS = 40
+PCB_REVIEW_SHEET = 'PCB图纸评审'
 
 
 def _range(first_row, first_col, last_row, last_col):
@@ -297,10 +298,18 @@ def _dropdowns(sheet, warnings):
     return dropdowns
 
 
-def _embedded_images(sheet, values, warnings):
+def _embedded_images(sheet, values, warnings, filter_range=None):
     images = []
     seen = set()
     merges = list(sheet.merged_cells.ranges)
+    # The drawing report has one picture per F detail cell. Its full-page
+    # overviews are below the filtered rows, anchored to empty cells.
+    drawing = sheet.title == PCB_REVIEW_SHEET
+    detail_rows = None
+    if drawing and filter_range:
+        _, header, _, last = range_boundaries(filter_range)
+        if header is not None and last is not None:
+            detail_rows = range(header + 1, last + 1)
     for image in sheet._images:
         marker = getattr(image.anchor, '_from', None)
         if marker is None:
@@ -317,6 +326,10 @@ def _embedded_images(sheet, values, warnings):
             reason = '图片锚点位于合并区域'
         elif 'formula' in content or (value is not None and not isinstance(value, str)):
             reason = '图片锚点含需保留的公式或非文本值'
+        elif detail_rows and row < detail_rows.start:
+            reason = '图片会覆盖 PCB 图纸表头或汇总'
+        elif detail_rows and row in detail_rows and col != 6:
+            reason = 'PCB 图纸明细图片须锚定在 F 列，避免覆盖其他列'
         if reason:
             warnings.append(f'{cell} {reason}，该图片保留在 Excel。')
         seen.add(cell)
@@ -331,11 +344,15 @@ def _embedded_images(sheet, values, warnings):
         extent = getattr(image.anchor, 'ext', None)
         width = max(1, EMU_to_pixels(extent.cx)) if extent else image.width
         height = max(1, EMU_to_pixels(extent.cy)) if extent else image.height
-        images.append({
+        item = {
             'cell': cell, 'row': row, 'col': col, 'png': data, 'sha256': sha256(data).hexdigest(),
             'width': width, 'height': height, 'pixel_width': image.width, 'pixel_height': image.height,
             'label': value if isinstance(value, str) else '', 'publish': reason is None,
-        })
+        }
+        if drawing:
+            inline = col == 6 and (not detail_rows or row in detail_rows)
+            item['placement'] = 'inline' if inline else 'appendix'
+        images.append(item)
     return sorted(images, key=lambda image: (image['row'], image['col']))
 
 
@@ -357,7 +374,9 @@ def read_workbook(path: Path) -> list[dict]:
             # not expand the value rectangle or materialize an oversized grid.
             cells = list(sheet._cells.values())
             values = {(cell.row, cell.column): _cell_payload(cell) for cell in cells if cell.value is not None}
-            images = _embedded_images(sheet, values, warnings)
+            filter_warnings = []
+            filter_range = _filter_range(sheet, filter_warnings)
+            images = _embedded_images(sheet, values, warnings, filter_range)
             image_cells = [(image['row'], image['col']) for image in images if image['publish']]
             coordinates = (*values, *image_cells)
             height = max((row for row, _ in coordinates), default=1)
@@ -367,9 +386,12 @@ def read_workbook(path: Path) -> list[dict]:
             formula_ranges = [_area(start, col, min(start + VERIFY_ROWS - 1, last_row), last_col)
                               for row, col, last_row, last_col, _ in _rectangles(formulas)
                               for start in range(row, last_row + 1, VERIFY_ROWS)]
+            # Keep warning order stable for existing publication receipts.
+            styles = _styles(sheet, cells, theme, warnings)
+            warnings.extend(filter_warnings)
             sheets.append({
                 'name': sheet.title, 'range': _range(1, 1, height, width), 'cells': matrix,
-                'styles': _styles(sheet, cells, theme, warnings), 'filter_range': _filter_range(sheet, warnings),
+                'styles': styles, 'filter_range': filter_range,
                 'conditionals': _conditional_rules(sheet, theme, warnings), 'dropdowns': _dropdowns(sheet, warnings),
                 'formula_ranges': formula_ranges, 'image_count': len(sheet._images), 'warnings': warnings,
                 'embedded_images': images,

@@ -1,6 +1,6 @@
 # 生成及回读 Excel
 
-先按 [报告规则](report.md) 审核，再准备 UTF-8 的 `review.json`。中间文件放在本次本地工作目录。前三张表包含选型、条款及 BOM 证据。`pcbSafety` 提供第 4 张表的数据，按 [PCB 距离取证和判定](pcb-distance.md) 生成。有整机及跨专业边界事项时填写可选的顶层 `systemChecks` 数组。有需向供应商或协同方收集的资料时填写可选的顶层 `missingMaterials` 数组。
+先按 [报告规则](report.md) 审核，再准备 UTF-8 的 `review.json`。中间文件放在本次本地工作目录。前三张表包含选型、条款及 BOM 证据。`pcbSafety` 提供第 4 张表的数据，按 [PCB 距离取证和判定](pcb-distance.md) 生成。按 [PCB 图纸评审流程](pcb-drawing-review.md) 生成可选的顶层 `pcbReview` 对象。有整机及跨专业边界事项时填写可选的顶层 `systemChecks` 数组。有需向供应商或协同方收集的资料时填写可选的顶层 `missingMaterials` 数组。
 
 ## 中间数据
 
@@ -60,6 +60,67 @@
 - 可选字段 `comparison[].pcbPackage`、`pcbPhysicalRef`、`pcbLogicalRef`、`threeWayStatus`、`pcbEvidence` 用于三方核对。`circuitFindings[]` 记录 `id`、`module`、`title`、`evidence`、`note`、`status`，可附 `priority` 和 `action`。`status` 取 `OK`、`NG`、`NC`。报告聚合严重度时，明细可单独提供 `priority`，没有分级依据时留空。
 - Sheet4 用 `nativeMeasured`、`confirmedSlotMeasured` 和 `slotEvidence` 保留两种开槽场景。NG 和黄色 OK 可用 `pcbSafety.figures[]` 的 `rowId` 关联图片（`path`、`title`、`source`、`inlineLabel`），也可在明细行直接传 `inlineImage` 对象或文件路径，配合行级 `inlineLabel`。相对图片路径以审核 JSON 所在目录为准。Excel 的 D 列顶部显示一行定位文字，图片跟在下方。飞书对应单元格以纯 `embed-image` 显示，定位标题已印在 Sheet4 局部图的 PNG 顶部。K 列「AI备注与证据」用一到两句说明结论、偏差或动作，需要时附一行溯源，网络、端点及图元编号各记录一次。未关联的图片或显式设置 `appendix: true` 的图片保留在表尾。只有文字依据的行继续显示原位置说明。
 
+### PCB 图纸评审
+
+`pcbReview` 省略、为 `null` 或为 `[]` 时沿用原表序、列序和总览统计。启用此章时传对象，`scope` 为非空范围说明，`sources` 为非空来源文本数组，`rows` 为非空明细数组。可选的 `boardSummary` 为简短文本或对象，显示在第 3 行。完整证据保留在本地，给模型的上下文先提供摘要、相关编号和原图，需要时再按编号取明细。
+
+每行前十列各对应一个非空文本字段。以下字段名区分大小写。
+
+| 列 | 表头 | 字段及填写口径 |
+| --- | --- | --- |
+| A | 编号 | `id` 从 `PCBR-01` 起，后缀为至少两位 ASCII 数字，编号唯一。 |
+| B | 评审维度 | `category` 按 [报告维度](report.md#5-pcb-图纸评审) 填写。 |
+| C | 优先级 | `priority` 仅取 `P0`、`P1`、`P2`、`Info`。 |
+| D | 检查项 | `item` 写检查对象和方法。 |
+| E | 涉及位号／网络 | `target` 写位号、网络或适用范围。 |
+| F | 图面定位与附图 | `location` 写板面和 mm 坐标。带图时优先用单行 `inlineLabel`。 |
+| G | 规范／判据 | `standard` 写限值、单位、适用条件和出处。 |
+| H | 实测几何与视觉复核结果 | `finding` 区分几何实测、估算及目视结果，未核图时说明待核范围。 |
+| I | 结论 | `decision` 仅取 `OK`、`关注`、`NG`、`待确认`、`NC`。 |
+| J | 整改建议与证据溯源 | `action` 写动作、原生流名及记录编号，必要时附 `SYS-xx` 或 `DOC-xx`。 |
+| K | 工程师复核结论 | 保持浅黄色留空，供工程师填写。 |
+
+以下合成片段可直接用 `--pcb-review-only` 验证无图模式。完整审核时将片段中的 `pcbReview` 对象并入原 `review.json` 顶层，保留原项目和其他章节。
+
+```json
+{
+  "project": "合成板评审",
+  "pcbReview": {
+    "scope": "示例板，顶层铜图形与丝印的局部检查",
+    "sources": ["example.PcbDoc"],
+    "boardSummary": "示例双面板",
+    "rows": [
+      {
+        "id": "PCBR-01",
+        "category": "焊盘丝印与DFM",
+        "priority": "P1",
+        "item": "阻焊桥风险",
+        "target": "U1，1 脚与 2 脚",
+        "location": "顶层 (5.00, 4.00) mm",
+        "standard": "示例筛查阈值为铜边间距小于 0.25 mm 时关注",
+        "finding": "合成铜边间距 0.21 mm，待复核阻焊开窗。",
+        "decision": "关注",
+        "action": "按制造层复核成品阻焊桥。Pads6 #1、Pads6 #2。"
+      }
+    ]
+  }
+}
+```
+
+**图片绑定。** 行内用 `inlineImage` 文件路径或图片对象，可配合 `inlineLabel`。也可将以下数组写入 `pcbReview.figures`，其中 `rowId` 须匹配对应明细。图片用 PNG 或 JPEG，`path` 可写为 `file`，相对路径以传给生成器的 JSON 所在目录为准。若移动或合并片段，须相应更新图片路径。提供 `widthPx` 和 `heightPx` 时须与原图尺寸一致。
+
+```json
+[
+  {"rowId": "PCBR-01", "path": "figures/detail.png", "inlineLabel": "U1 顶层 (5.00, 4.00) mm", "source": "Pads6 #1、Pads6 #2"},
+  {"path": "figures/overview_top.png", "title": "顶层整板", "source": "example.PcbDoc"},
+  {"path": "figures/overview_bottom.png", "title": "底层整板", "source": "example.PcbDoc", "appendix": true}
+]
+```
+
+同一行保留一张局部图。直接指定的图优先，同路径的元数据合并，其他图、无 `rowId` 的整板图及 `appendix: true` 的图排在来源之后。F 列顶部显示一行定位文字，局部图在下方，行高至少 130pt。飞书发布时该单元格使用纯图片，定位标题要印在 PNG 顶部。查看原分辨率时打开整板或局部 PNG，核对板面、位号、丝印和原生记录后更新 `finding`。推荐在提供 `supports_image_detail_original` 的 GPT-6.3 Astra 环境中分批复核，保留未核对范围。
+
+**统计与筛选。** 第 4 行的 B、D、F、H、J 分别为总数、NG、关注·待确认、OK、NC。总数使用 `COUNTA` 统计 A 列，其他使用 `COUNTIF` 统计 I 列，F4 合计「关注」和「待确认」。公式和缓存仅覆盖第 6 行至最后一条明细。第 5 行为筛选表头，冻结到 `C6`。总览的需关注行数等于 D4 加 F4，点击各行「查看」定位到对应 `PCBR-xx`，K1 的「← 返回总览」可跳回首页。
+
 ### 整机协同排查
 
 `systemChecks` 可省略或设为 `[]`。非空数组的每个对象对应一个可独立关闭的事项，九个字段均必填。除 `relatedRefs` 为数组外，其余字段为非空白字符串。
@@ -100,7 +161,7 @@
 
 ### 待补充资料清单
 
-清单收纳需供应商或协同方提供的定制、非标或项目专属器件规格书、版本发布基线、PCB 制板资料与同版编译网表、单板实测证据，以及整机负载、安规、工艺、固件和结构资料。审图方须自行查证通用市售标准件规格书，禁止向工程师或供应商索要，也禁止列入 `missingMaterials[]`。公开检索无果且确实缺少型号或该子型号无公开资料时，仅登记具体放行品牌料号或非公开原厂版次页的请求，在 `purpose` 写明已检索的公开渠道、缺少具体厂商料号或未查得该子型号资料的情况和验收要点。[报告口径](report.md#6-待补充资料清单按需)
+清单收纳需供应商或协同方提供的定制、非标或项目专属器件规格书、版本发布基线、PCB 制板资料与同版编译网表、单板实测证据，以及整机负载、安规、工艺、固件和结构资料。审图方须自行查证通用市售标准件规格书，禁止向工程师或供应商索要，也禁止列入 `missingMaterials[]`。公开检索无果且确实缺少型号或该子型号无公开资料时，仅登记具体放行品牌料号或非公开原厂版次页的请求，在 `purpose` 写明已检索的公开渠道、缺少具体厂商料号或未查得该子型号资料的情况和验收要点。[报告口径](report.md#7-待补充资料清单按需)
 
 `missingMaterials` 可省略或设为 `[]`，两种输入均沿用现有表序和列序。非空数组的每个对象对应一项可独立交付和验收的资料，八个字段均必填。除 `relatedRefs` 为数组外，其余字段须为非空白字符串。
 
@@ -143,9 +204,11 @@
 使用 [Python 工作簿生成器](../scripts/build-review.py)。报告含 PNG 或 JPEG 时同一环境安装 `Pillow`。以下命令在 Skill 根目录执行，替换报告路径。
 
 ```text
-python -m pip install openpyxl
+python -m pip install openpyxl Pillow
 python scripts/build-review.py review.json 项目-原理图PCB及BOM评审.xlsx
 python scripts/build-review.py --dashboard review.json 项目-带整改总览.xlsx
+python scripts/build-review.py --pcb-review-only pcb-review-fragment.json 项目-PCB图纸评审.xlsx
+python scripts/build-review.py --pcb-review-only --dashboard pcb-review-fragment.json 项目-PCB图纸整改总览.xlsx
 ```
 
 `--dashboard` 在详情表之前添加「工程师整改总览」。顶部列出每张来源工作表的需关注行数、统计条件、跳转和合计。整改明细可跳到来源行，原理图器件行从第 7 行开始。各详情表标题行末列的「← 返回总览」可返回总览。有整机协同排查表或补件清单时，分别统计「待排查」与「待提供」。原理图评审的「不合适／待确认」计数取 Sheet1 判定。
@@ -154,15 +217,18 @@ python scripts/build-review.py --dashboard review.json 项目-带整改总览.xl
 
 各表的标题、表头和明细统一用 Microsoft YaHei 10pt，按内容估算换行。正文行高按 Excel 16.0 实测的每个显示行 16.5pt 计算，再加 6pt 固定留白，上限为 409pt。Checklist 的 Description 和 AI备注列宽为 80，总览的「问题或边界」列宽为 78。淡蓝灰来源和范围说明带覆盖左侧约六成列宽，目标宽度最多为 150 个字符宽单位，合并边界取整列。工程师填报列留空并用浅黄色标示。各表默认以 90% 缩放显示，打印采用横向 A4，缩放到一页宽，高度按内容分页。
 
-完整审核可使用 `pcb_distance_review.py --base-review` 将 `pcbSafety` 加入同一 JSON。三个基础详情表之后按可用数据依次追加 PCB、整机及补件详情。使用齐全的 `pcbSafety`、非空 `systemChecks` 和非空 `missingMaterials`，并加 `--dashboard` 时输出七张表。独立 PCB 距离审核使用 `--pcb-only` 和 `{ "project": "项目名", "pcbSafety": {...} }` 数据，输出 PCB 详情及可选总览，忽略 `missingMaterials`。已有 Codex Node.js 环境仍可用 `build-review.mjs` 生成其原有版式及预览。带整机协同排查或补件清单的报告使用 Python 生成器。
+完整审核可使用 `pcb_distance_review.py --base-review` 将 `pcbSafety` 加入同一 JSON，使用 `pcb_drawing_review.py --review-out` 生成图纸评审片段。三个基础详情表之后按可用数据依次追加 `pcbSafety`、`pcbReview`、`systemChecks` 及 `missingMaterials`。四项齐备并加 `--dashboard` 时输出八张表，省略 `pcbReview` 时相同输入输出七张表。
+
+独立距离审核使用 `--pcb-only` 和 `{ "project": "项目名", "pcbSafety": {...} }` 数据。独立图纸评审使用 `--pcb-review-only` 和含 `pcbReview` 的片段，允许省略 `project`。两种独立模式互斥，均可搭配 `--dashboard`。已有 Codex Node.js 环境仍可用 `build-review.mjs` 生成其原有版式及预览。带图纸评审、整机协同排查或补件清单的报告使用 Python 生成器。
 
 ## 回读验收
 
-1. 完整审核的表序从「原理图评审」「原理图Checklist」「原理图与BOM」「PCB爬电距离检查」起，依次核对按需追加的「整机协同排查」「待补充资料清单」。核对位号、Checklist 原行、BOM 原行、替代料和无位号物料与独立清单相符。独立 PCB 输出回读其单张详情表及启用的总览。
+1. 完整审核的表序从「原理图评审」「原理图Checklist」「原理图与BOM」「PCB爬电距离检查」起，依次核对按需追加的「PCB图纸评审」「整机协同排查」「待补充资料清单」。核对位号、Checklist 原行、BOM 原行、替代料和无位号物料与独立清单相符。独立 PCB 输出回读其单张详情表及启用的总览。
 2. 抽核一个可比相符项、一个差异项以及一个预留或证据缺口。确认原值、页码、原行和结论吻合，图示封装、PCB 实际封装与 BOM 封装仍可区分。像 0603 的封装代号按文本保留。
 3. 核对「原理图评审」冻结位置为 `C7`，筛选范围覆盖表头和逐器件明细，模块汇总行可见。核对 `A5` 和模块 `SUMPRODUCT` 公式的引用与缓存，以及上下跳转和总览里的器件跳转。核对「原理图Checklist」仅有 NC、NG、OK，下拉限制可用。确认 NC 有实际不适用理由，NG 备注说明性质。检查工程师列留空、冻结、筛选、换行和公式缓存。
 4. 核对第四表的量测口径、J/K、原表行号、端点、黄色 OK 和工程师复核栏。对行内图，`verify_report()` 回读 D 列单行文字、图片锚点和尺寸、行高、字体、公式及 K 列追溯信息。来源不可读时在受影响的表中说明范围和补件。交付说明实际完成的远程取证、制造前提及本次局限。
-5. 有整机表时，`verify_report()` 回读整机计数、明细值、格式及 Sheet1 的事项索引。抽核共享事项的位号合并、确认结论列留空、换行、冻结和筛选。
-6. 有补件清单时，`verify_report()` 回读明细值、状态公式与缓存、提供方筛选、冻结、换行和工程师收件栏。抽核 `DOC-xx` 与原明细的一致性。带整改总览时核对整机与补件的独立计数和跳转目标。选择飞书交付时按同一工作表顺序核对本地读取结果。
+5. 有图纸评审时，`verify_report()` 回读 `C6` 冻结、筛选范围、行 4 公式与缓存、明细样式、K 列留空、F 列单行标签与图片锚点、行高和表尾附图。核对五种结论合计与总数相符，抽查总览跳转及原图对应的流名、记录号、坐标与判据。飞书本地读表需无警告，确认行内图与附图数量、锚点和原始像素尺寸。
+6. 有整机表时，`verify_report()` 回读整机计数、明细值、格式及 Sheet1 的事项索引。抽核共享事项的位号合并、确认结论列留空、换行、冻结和筛选。
+7. 有补件清单时，`verify_report()` 回读明细值、状态公式与缓存、提供方筛选、冻结、换行和工程师收件栏。抽核 `DOC-xx` 与原明细的一致性。带整改总览时核对整机与补件的独立计数和跳转目标。选择飞书交付时按同一工作表顺序核对本地读取结果。
 
 用户选择飞书时，先在本地任务目录完成上述生成及回读，再按 [飞书发布](feishu.md) 生成原生电子表格。
